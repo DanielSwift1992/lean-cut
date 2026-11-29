@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+*.olean
+*.ilean
+*.c
+*.jsonl
+.lake/
+.DS_Store

@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""VI Cut-Preserving Proof Auditor for compiled Lean 4 kernel terms.
+
+Reads JSONL emitted by export_kernel.lean and audits 4 VI levels:
+  Level 1 (Spec & Trust Boundary): sorryAx, custom axioms, native_decide/trustCompiler,
+      unsafe/@[implemented_by]/@[extern] leaks, collapsed/degenerate specification defs
+      (True/False/constant functions referenced in theorem statements), vacuous False.elim.
+  Level 2 (VC111 + U9 Exact Image): live use of explicit Prop hypotheses (pruning dead
+      let/have chains), unused Prop typeclasses ([StrictLT], [LawfulBEq], ...), and
+      structure field projection audits (which fields of a struct binder enter the proof).
+  Level 3 (SW10 + EF12 Cut Skeleton): unfolded tree vs. deduplicated DAG blowup with
+      exact culprit hot subterm, Tarjan SCC rings, bottom-up rank, bottleneck lemmas.
+  Level 4 (Cut Certificate & CI Gate): deterministic SHA-256 certificate JSON,
+      GitHub-ready Markdown report, and --strict CI exit code.
+"""
+import argparse
+import hashlib
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+
+EQ_LEMMA_RE = re.compile(
+    r"\.(eq_\d+|eq_unfold|induct|induct_unfolding|fun_cases|fun_cases_unfolding|match_\d+|proof_\d+)$"
+)
+STD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+COMPILER_AXIOMS = {"Lean.ofReduceBool", "Lean.trustCompiler"}
+
+
+def is_compiler_axiom(ax: str) -> bool:
+    return ax in COMPILER_AXIOMS or "._native.native_decide." in ax
+
+
+def is_compiler_aux(name: str) -> bool:
+    return bool(EQ_LEMMA_RE.search(name)) or "._" in name
+
+
+def display_name(name: str) -> str:
+    if name.startswith("_private."):
+        parts = name.split(".0.", 1)
+        if len(parts) == 2:
+            return f"[priv] {parts[1]}"
+    return name
+
+
+def fmt_binder(b: dict) -> str:
+    n = b["name"]
+    th = b.get("typeHead", "")
+    if n.startswith("inst._@") and th:
+        return f"[{th}]"
+    return f"{n}:{th}" if th and not b["isExplicit"] else n
+
+
+def tarjan_scc(nodes, adj):
+    index_counter = [0]
+    stack = []
+    on_stack = set()
+    index = {}
+    lowlink = {}
+    sccs = []
+    sys.setrecursionlimit(max(10000, len(nodes) * 4))
+
+    def strongconnect(v):
+        index[v] = lowlink[v] = index_counter[0]
+        index_counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in adj.get(v, ()):
+            if w not in index:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], index[w])
+        if lowlink[v] == index[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            sccs.append(comp)
+
+    for v in nodes:
+        if v not in index:
+            strongconnect(v)
+    return sccs
+
+
+def analyze(path: str, label: str, include_aux: bool = False) -> dict:
+    raw = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            raw.append(json.loads(line))
+
+    items = [r for r in raw if include_aux or not is_compiler_aux(r["name"])]
+    thms = [r for r in items if r["kind"] == "thm"]
+    defs = [r for r in items if r["kind"] == "def"]
+    axioms_decl = [r for r in items if r["kind"] == "axiom"]
+
+    # Index degenerate definitions (Level 1)
+    degen_defs = {}
+    for d in defs:
+        reasons = []
+        if d.get("isConstTrue"):
+            reasons.append("collapsed-True")
+        elif d.get("isConstFalse"):
+            reasons.append("collapsed-False")
+        elif d.get("isConstantBody") and d.get("explicitParamCount", 0) > 0:
+            reasons.append(f"ignores-all-{d['explicitParamCount']}-params")
+        if reasons:
+            degen_defs[d["name"]] = reasons
+
+    # Level 1: Trust boundary & spec degeneracy
+    sorry_hits = [r for r in thms if "sorryAx" in r["axioms"]]
+    native_decide_hits = [
+        r for r in thms
+        if r.get("usesNativeDecide") or any(is_compiler_axiom(a) for a in r["axioms"])
+    ]
+    custom_ax_hits = []
+    for r in thms:
+        extra = [
+            a for a in r["axioms"]
+            if a not in STD_AXIOMS and a != "sorryAx" and not is_compiler_axiom(a)
+        ]
+        if extra:
+            custom_ax_hits.append((extra, r))
+
+    trust_leak_hits = []
+    for r in thms:
+        leaks = []
+        if r.get("unsafeDeps"):
+            leaks.append(f"unsafe={r['unsafeDeps']}")
+        if r.get("implementedByDeps"):
+            leaks.append(f"implemented_by={r['implementedByDeps']}")
+        if r.get("externDeps"):
+            leaks.append(f"extern={r['externDeps']}")
+        if leaks:
+            trust_leak_hits.append((leaks, r))
+
+    spec_degen_hits = []
+    for r in thms:
+        bad = []
+        for tc in r.get("typeConsts", []):
+            if tc in degen_defs:
+                bad.append(f"{display_name(tc)}({','.join(degen_defs[tc])})")
+        if bad:
+            spec_degen_hits.append((bad, r))
+
+    ax_counts = Counter()
+    for r in thms:
+        for a in r["axioms"]:
+            ax_counts[a] += 1
+
+    # Level 2: VC111 (explicit Prop, implicit/typeclass Prop, structure fields)
+    unused_explicit_prop = []
+    unused_implicit_prop = []
+    struct_field_hits = []
+    for r in thms:
+        exp_up = [
+            fmt_binder(b) for b in r.get("binders", [])
+            if b["isProp"] and b["isExplicit"] and not b["usedInType"] and not b["usedInProof"]
+        ]
+        imp_up = [
+            fmt_binder(b) for b in r.get("binders", [])
+            if b["isProp"] and not b["isExplicit"] and not b["usedInType"] and not b["usedInProof"]
+        ]
+        if exp_up:
+            unused_explicit_prop.append((exp_up, r))
+        if imp_up:
+            unused_implicit_prop.append((imp_up, r))
+        for sa in r.get("structAudits", []):
+            if not sa.get("escapedWholeInProof", True) and sa.get("unusedFieldsInProof"):
+                struct_field_hits.append((sa, r))
+
+    false_elim_with_unused = [
+        (exp_up, r) for exp_up, r in unused_explicit_prop if r["usesFalseElim"]
+    ]
+    trivial_with_unused_prop = [
+        (exp_up, r) for exp_up, r in unused_explicit_prop if r["isTrivialBody"]
+    ]
+
+    # Level 3: SW10 + EF12
+    total_dag = sum(r["dagNodes"] for r in thms)
+    total_tree = sum(r["treeNodes"] for r in thms)
+    global_ratio = total_tree / max(1, total_dag)
+
+    thm_set = {r["name"] for r in thms}
+    deps = {}
+    rev_deps = defaultdict(set)
+    for r in thms:
+        u = r["name"]
+        d = [c for c in r["proofConsts"] if c in thm_set and c != u]
+        deps[u] = set(d)
+        for v in d:
+            rev_deps[v].add(u)
+
+    sccs = tarjan_scc(list(thm_set), deps)
+    nontrivial_rings = [c for c in sccs if len(c) > 1]
+
+    rank = {}
+    def get_rank(u):
+        if u in rank:
+            return rank[u]
+        rank[u] = 0 if not deps[u] else 1 + max(get_rank(v) for v in deps[u])
+        return rank[u]
+    if not nontrivial_rings:
+        for u in thm_set:
+            get_rank(u)
+
+    trans_dependents = {}
+    for v in thm_set:
+        seen = set()
+        q = list(rev_deps[v])
+        while q:
+            cur = q.pop()
+            if cur not in seen:
+                seen.add(cur)
+                q.extend(rev_deps[cur])
+        trans_dependents[v] = len(seen)
+
+    roots = [u for u in thm_set if not rev_deps[u]]
+    isolated = [u for u in thm_set if not rev_deps[u] and not deps[u]]
+    max_rank = max(rank.values()) if rank else 0
+
+    # Level 4: Deterministic Cut Certificate & Gate Verdict
+    fail_reasons = []
+    warn_reasons = []
+    if sorry_hits:
+        fail_reasons.append(f"{len(sorry_hits)} sorryAx leak(s)")
+    if custom_ax_hits:
+        fail_reasons.append(f"{len(custom_ax_hits)} custom axiom use(s)")
+    if native_decide_hits:
+        fail_reasons.append(f"{len(native_decide_hits)} native_decide/trustCompiler use(s)")
+    if trust_leak_hits:
+        fail_reasons.append(f"{len(trust_leak_hits)} unsafe/@[implemented_by]/@[extern] leak(s)")
+    if spec_degen_hits:
+        fail_reasons.append(f"{len(spec_degen_hits)} theorem(s) using collapsed/degenerate spec def")
+    if unused_explicit_prop:
+        fail_reasons.append(f"{len(unused_explicit_prop)} theorem(s) with unused explicit Prop hypothesis")
+
+    if unused_implicit_prop:
+        warn_reasons.append(f"{len(unused_implicit_prop)} theorem(s) with unused Prop typeclass binder")
+    if struct_field_hits:
+        warn_reasons.append(f"{len(struct_field_hits)} struct binder(s) with unused fields in proof")
+
+    verdict = "FAIL" if fail_reasons else ("WARN" if warn_reasons else "PASS")
+
+    canonical_digest_payload = [
+        {
+            "name": r["name"],
+            "module": r["module"],
+            "axioms": sorted(r["axioms"]),
+            "dagNodes": r["dagNodes"],
+            "unusedProp": sorted(r.get("unusedPropBinders", [])),
+            "deadBindingProp": sorted(r.get("deadBindingPropBinders", [])),
+            "trustLeaks": sorted(
+                r.get("unsafeDeps", []) + r.get("implementedByDeps", []) + r.get("externDeps", [])
+            ),
+        }
+        for r in sorted(thms, key=lambda x: x["name"])
+    ]
+    cert_sha256 = hashlib.sha256(
+        json.dumps(canonical_digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "label": label,
+        "verdict": verdict,
+        "certificate_sha256": cert_sha256,
+        "fail_reasons": fail_reasons,
+        "warn_reasons": warn_reasons,
+        "counts": {
+            "raw_items": len(raw),
+            "theorems": len(thms),
+            "defs": len(defs),
+            "declared_axioms": len(axioms_decl),
+        },
+        "level1": {
+            "axiom_footprint": dict(ax_counts),
+            "sorry_hits": sorry_hits,
+            "custom_ax_hits": custom_ax_hits,
+            "native_decide_hits": native_decide_hits,
+            "trust_leak_hits": trust_leak_hits,
+            "spec_degen_hits": spec_degen_hits,
+            "false_elim_with_unused": false_elim_with_unused,
+            "trivial_with_unused_prop": trivial_with_unused_prop,
+        },
+        "level2": {
+            "unused_explicit_prop": unused_explicit_prop,
+            "unused_implicit_prop": unused_implicit_prop,
+            "struct_field_hits": struct_field_hits,
+        },
+        "level3": {
+            "total_dag": total_dag,
+            "total_tree": total_tree,
+            "global_ratio": global_ratio,
+            "thms": thms,
+            "internal_edges": sum(len(v) for v in deps.values()),
+            "nontrivial_rings": len(nontrivial_rings),
+            "max_rank": max_rank,
+            "roots": len(roots),
+            "isolated": len(isolated),
+            "rev_deps": rev_deps,
+            "rank": rank,
+            "trans_dependents": trans_dependents,
+        },
+    }
+
+
+def print_text_report(res: dict):
+    c = res["counts"]
+    l1 = res["level1"]
+    l2 = res["level2"]
+    l3 = res["level3"]
+
+    print(f"\n{'=' * 78}")
+    print(f"VI CUT-PRESERVING PROOF AUDIT: {res['label']}")
+    print(f"{'=' * 78}")
+    print(
+        f"Verdict: {res['verdict']}  |  Cut Certificate SHA-256: {res['certificate_sha256'][:16]}..."
+    )
+    print(
+        f"Items: {c['raw_items']}  |  Theorems: {c['theorems']}  |  Defs: {c['defs']}  |  Declared axioms: {c['declared_axioms']}"
+    )
+    if res["fail_reasons"]:
+        print(f"  FAIL reasons: {'; '.join(res['fail_reasons'])}")
+    if res["warn_reasons"]:
+        print(f"  WARN reasons: {'; '.join(res['warn_reasons'])}")
+
+    print("\n[LEVEL 1] SPEC DEGENERACY & TRUST BOUNDARY")
+    print(f"    Axiom footprint across {c['theorems']} theorems: {l1['axiom_footprint']}")
+    print(f"    sorryAx leaks: {len(l1['sorry_hits'])}")
+    for r in l1["sorry_hits"][:10]:
+        print(f"      ! SORRY: {display_name(r['name'])} ({r['module']})")
+    print(f"    Custom/non-standard axioms: {len(l1['custom_ax_hits'])}")
+    for extra, r in l1["custom_ax_hits"][:10]:
+        print(f"      ! CUSTOM AXIOM {extra}: {display_name(r['name'])} ({r['module']})")
+    print(f"    native_decide / trustCompiler: {len(l1['native_decide_hits'])}")
+    for r in l1["native_decide_hits"][:10]:
+        print(f"      ! NATIVE-DECIDE: {display_name(r['name'])} ({r['module']})")
+    print(f"    unsafe / @[implemented_by] / @[extern] leaks: {len(l1['trust_leak_hits'])}")
+    for leaks, r in l1["trust_leak_hits"][:10]:
+        print(f"      ! TRUST-LEAK: {display_name(r['name'])} ({r['module']}): {', '.join(leaks)}")
+    print(f"    Theorems relying on collapsed/degenerate spec defs: {len(l1['spec_degen_hits'])}")
+    for bad, r in l1["spec_degen_hits"][:15]:
+        print(f"      ! DEGEN-SPEC: {display_name(r['name'])} ({r['module']}): {', '.join(bad)}")
+    if l1["false_elim_with_unused"]:
+        print(f"    Vacuous False.elim ignoring an explicit Prop hypothesis: {len(l1['false_elim_with_unused'])}")
+        for exp_up, r in l1["false_elim_with_unused"][:10]:
+            print(f"      ! VACUOUS-BYPASS: {display_name(r['name'])} (unused Prop: {exp_up})")
+
+    print("\n[LEVEL 2] VC111 & U9 EXACT IMAGE — UNUSED HYPOTHESES, TYPECLASSES & STRUCT FIELDS")
+    print(
+        f"    Unused EXPLICIT Prop hypotheses: {len(l2['unused_explicit_prop'])} / {c['theorems']}"
+    )
+    for up, r in sorted(l2["unused_explicit_prop"], key=lambda x: (-len(x[0]), -x[1]["dagNodes"]))[:20]:
+        flags = []
+        if r.get("deadBindingPropBinders"):
+            flags.append(f"dead-binding={r['deadBindingPropBinders']}")
+        if r["usesFalseElim"]:
+            flags.append("False.elim")
+        if r["isTrivialBody"]:
+            flags.append("trivial-body")
+        flag_s = f"  [{', '.join(flags)}]" if flags else ""
+        print(f"      - {display_name(r['name'])} ({r['module']}): unused Prop = {up}{flag_s}")
+    print(
+        f"    Unused IMPLICIT/typeclass Prop binders: {len(l2['unused_implicit_prop'])} / {c['theorems']}"
+    )
+    for up, r in sorted(l2["unused_implicit_prop"], key=lambda x: (-len(x[0]), -x[1]["dagNodes"]))[:15]:
+        print(f"      ~ (typeclass/imp) {display_name(r['name'])} ({r['module']}): {up}")
+    if len(l2["unused_implicit_prop"]) > 15:
+        print(f"      ... and {len(l2['unused_implicit_prop']) - 15} more")
+    print(
+        f"    Structure binders with unused fields in proof: {len(l2['struct_field_hits'])}"
+    )
+    for sa, r in sorted(
+        l2["struct_field_hits"],
+        key=lambda x: (-len(x[0]["unusedFieldsInProof"]), -x[1]["dagNodes"]),
+    )[:15]:
+        print(
+            f"      ~ {display_name(r['name'])} ({sa['binderName']} : {sa['structName']}): "
+            f"used={sa['usedFieldsInProof']}  UNUSED={sa['unusedFieldsInProof']}"
+        )
+    if len(l2["struct_field_hits"]) > 15:
+        print(f"      ... and {len(l2['struct_field_hits']) - 15} more")
+
+    print("\n[LEVEL 3] SW10 & EF12 — TACTIC BLOWUP HOTSPOTS & CUT SKELETON")
+    print(
+        f"    Total DAG nodes: {l3['total_dag']:,}  |  Total tree nodes: {l3['total_tree']:,}  |  Global ratio: {l3['global_ratio']:.1f}x"
+    )
+    thms = l3["thms"]
+    ratios = [(r["treeNodes"] / max(1, r["dagNodes"]), r) for r in thms if r["dagNodes"] >= 50]
+    print("    Top 8 highest SW10 blowup ratios (DAG >= 50) + hotspot subterm:")
+    for rat, r in sorted(ratios, key=lambda x: -x[0])[:8]:
+        hot = r.get("hotSubterm")
+        hot_s = (
+            f"  hotspot: {hot['head']} (size={hot['subtreeNodes']:,}, parents={hot['directParents']})"
+            if hot
+            else ""
+        )
+        print(
+            f"      - {display_name(r['name'])}: {rat:.1f}x (tree={r['treeNodes']:,} vs DAG={r['dagNodes']:,}){hot_s}"
+        )
+    print(
+        f"    Internal theorem edges: {l3['internal_edges']}  |  SCC rings (>1): {l3['nontrivial_rings']}  |  Max rank: {l3['max_rank']}"
+    )
+    print(
+        f"    Top-level theorems (in-deg 0): {l3['roots']}  |  Isolated leaves: {l3['isolated']}"
+    )
+    print("    Top 8 load-bearing bottleneck lemmas (transitive dependents):")
+    for v, cnt in sorted(l3["trans_dependents"].items(), key=lambda x: (-x[1], x[0]))[:8]:
+        if cnt == 0:
+            break
+        print(
+            f"      - {display_name(v)}: supports {cnt} downstream (direct={len(l3['rev_deps'][v])}, rank={l3['rank'].get(v, -1)})"
+        )
+
+
+def build_certificate_json(res: dict) -> dict:
+    l1 = res["level1"]
+    l2 = res["level2"]
+    l3 = res["level3"]
+    return {
+        "schema": "vi-cut-certificate/v1",
+        "label": res["label"],
+        "verdict": res["verdict"],
+        "certificate_sha256": res["certificate_sha256"],
+        "fail_reasons": res["fail_reasons"],
+        "warn_reasons": res["warn_reasons"],
+        "counts": res["counts"],
+        "level1_summary": {
+            "axiom_footprint": l1["axiom_footprint"],
+            "sorry": [r["name"] for r in l1["sorry_hits"]],
+            "custom_axioms": [{"theorem": r["name"], "axioms": ax} for ax, r in l1["custom_ax_hits"]],
+            "native_decide": [r["name"] for r in l1["native_decide_hits"]],
+            "trust_leaks": [{"theorem": r["name"], "leaks": lk} for lk, r in l1["trust_leak_hits"]],
+            "degenerate_specs": [{"theorem": r["name"], "defs": bad} for bad, r in l1["spec_degen_hits"]],
+            "vacuous_false_elim": [{"theorem": r["name"], "unused": up} for up, r in l1["false_elim_with_unused"]],
+        },
+        "level2_summary": {
+            "unused_explicit_prop": [
+                {
+                    "theorem": r["name"],
+                    "module": r["module"],
+                    "unused": up,
+                    "dead_binding": r.get("deadBindingPropBinders", []),
+                }
+                for up, r in l2["unused_explicit_prop"]
+            ],
+            "unused_implicit_prop": [
+                {"theorem": r["name"], "module": r["module"], "unused": up}
+                for up, r in l2["unused_implicit_prop"]
+            ],
+            "unused_struct_fields": [
+                {
+                    "theorem": r["name"],
+                    "binder": sa["binderName"],
+                    "struct": sa["structName"],
+                    "used": sa["usedFieldsInProof"],
+                    "unused": sa["unusedFieldsInProof"],
+                }
+                for sa, r in l2["struct_field_hits"]
+            ],
+        },
+        "level3_summary": {
+            "total_dag": l3["total_dag"],
+            "total_tree": l3["total_tree"],
+            "global_ratio": round(l3["global_ratio"], 2),
+            "internal_edges": l3["internal_edges"],
+            "scc_rings": l3["nontrivial_rings"],
+            "max_rank": l3["max_rank"],
+            "top_bottlenecks": [
+                {"theorem": v, "downstream": cnt}
+                for v, cnt in sorted(l3["trans_dependents"].items(), key=lambda x: (-x[1], x[0]))[:10]
+                if cnt > 0
+            ],
+        },
+    }
+
+
+def build_markdown_report(res: dict) -> str:
+    cert = build_certificate_json(res)
+    badge = {"PASS": "PASS", "WARN": "WARN", "FAIL": "FAIL"}[res["verdict"]]
+    lines = [
+        f"# VI Cut Certificate: {res['label']}",
+        "",
+        f"- **Verdict:** `{badge}`",
+        f"- **Certificate SHA-256:** `{res['certificate_sha256']}`",
+        f"- **Audited:** {res['counts']['theorems']} theorems, {res['counts']['defs']} definitions, {res['counts']['declared_axioms']} declared axioms",
+        f"- **SW10 Blowup:** {cert['level3_summary']['total_dag']:,} DAG nodes -> {cert['level3_summary']['total_tree']:,} tree nodes ({cert['level3_summary']['global_ratio']}x)",
+        "",
+    ]
+    if res["fail_reasons"]:
+        lines.append("## Gate Failures")
+        for x in res["fail_reasons"]:
+            lines.append(f"- {x}")
+        lines.append("")
+    if res["warn_reasons"]:
+        lines.append("## Warnings (Weakening Opportunities)")
+        for x in res["warn_reasons"]:
+            lines.append(f"- {x}")
+        lines.append("")
+
+    l1 = cert["level1_summary"]
+    if any([l1["sorry"], l1["custom_axioms"], l1["native_decide"], l1["trust_leaks"], l1["degenerate_specs"]]):
+        lines.append("## Level 1 Findings (Spec & Trust Boundary)")
+        for n in l1["sorry"]:
+            lines.append(f"- `SORRY`: `{display_name(n)}`")
+        for item in l1["custom_axioms"]:
+            lines.append(f"- `CUSTOM AXIOM`: `{display_name(item['theorem'])}` uses `{item['axioms']}`")
+        for n in l1["native_decide"]:
+            lines.append(f"- `NATIVE-DECIDE`: `{display_name(n)}`")
+        for item in l1["trust_leaks"]:
+            lines.append(f"- `TRUST-LEAK`: `{display_name(item['theorem'])}` -> `{item['leaks']}`")
+        for item in l1["degenerate_specs"]:
+            lines.append(f"- `DEGEN-SPEC`: `{display_name(item['theorem'])}` -> `{item['defs']}`")
+        lines.append("")
+
+    l2 = cert["level2_summary"]
+    if l2["unused_explicit_prop"] or l2["unused_implicit_prop"] or l2["unused_struct_fields"]:
+        lines.append("## Level 2 Findings (VC111 & U9 Exact Image)")
+        for item in l2["unused_explicit_prop"][:25]:
+            db = f" (dead-binding: `{item['dead_binding']}`)" if item["dead_binding"] else ""
+            lines.append(f"- `UNUSED EXPLICIT PROP`: `{display_name(item['theorem'])}` -> `{item['unused']}`{db}")
+        for item in l2["unused_implicit_prop"][:25]:
+            lines.append(f"- `UNUSED TYPECLASS PROP`: `{display_name(item['theorem'])}` -> `{item['unused']}`")
+        for item in l2["unused_struct_fields"][:25]:
+            lines.append(
+                f"- `UNUSED STRUCT FIELDS`: `{display_name(item['theorem'])}` (`{item['binder']} : {item['struct']}`) unused=`{item['unused']}`"
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="VI Cut-Preserving Lean 4 Kernel Auditor")
+    parser.add_argument("jsonl_path", help="Path to JSONL generated by export_kernel.lean")
+    parser.add_argument("label", nargs="?", default="Lean Project", help="Display label for the report")
+    parser.add_argument("--cert", help="Write deterministic JSON Cut Certificate to path")
+    parser.add_argument("--markdown", help="Write GitHub-ready Markdown report to path")
+    parser.add_argument("--strict", action="store_true", help="Exit with code 1 if verdict is FAIL")
+    parser.add_argument("--include-aux", action="store_true", help="Include compiler-generated aux lemmas")
+    args = parser.parse_args()
+
+    res = analyze(args.jsonl_path, args.label, include_aux=args.include_aux)
+    print_text_report(res)
+
+    if args.cert:
+        cert = build_certificate_json(res)
+        with open(args.cert, "w") as f:
+            json.dump(cert, f, indent=2, sort_keys=True)
+        print(f"\n[Level 4] Wrote Cut Certificate JSON -> {args.cert}")
+
+    if args.markdown:
+        md = build_markdown_report(res)
+        with open(args.markdown, "w") as f:
+            f.write(md)
+        print(f"[Level 4] Wrote Markdown Report -> {args.markdown}")
+
+    if args.strict and res["verdict"] == "FAIL":
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

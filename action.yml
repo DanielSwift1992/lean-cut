@@ -1,0 +1,51 @@
+name: "lean-cut"
+description: "Kernel-level proof integrity auditor and CI gate for Lean 4"
+inputs:
+  project:
+    description: "Path to the already-built Lean 4 project directory"
+    required: false
+    default: "."
+  modules:
+    description: "Space-separated root Lean module names to audit"
+    required: true
+  label:
+    description: "Display label for the report and Cut Certificate"
+    required: false
+    default: ""
+  cert:
+    description: "Output path for the Cut Certificate JSON"
+    required: false
+    default: "lean-cut-certificate.json"
+  markdown:
+    description: "Output path for the Markdown summary"
+    required: false
+    default: "lean-cut-report.md"
+  strict:
+    description: "Fail the CI step if verdict is FAIL (true/false)"
+    required: false
+    default: "true"
+runs:
+  using: "composite"
+  steps:
+    - name: Run lean-cut kernel audit
+      shell: bash
+      run: |
+        set -euo pipefail
+        export PYTHONPATH="${{ github.action_path }}/src:${PYTHONPATH:-}"
+        EXTRA_FLAGS=()
+        if [ -n "${{ inputs.label }}" ]; then
+          EXTRA_FLAGS+=(--label "${{ inputs.label }}")
+        fi
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          EXTRA_FLAGS+=(--strict)
+        fi
+        # shellcheck disable=SC2086
+        python3 -m lean_cut run \
+          --project "${{ inputs.project }}" \
+          --cert "${{ inputs.cert }}" \
+          --markdown "${{ inputs.markdown }}" \
+          "${EXTRA_FLAGS[@]}" \
+          ${{ inputs.modules }}
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "${{ inputs.markdown }}" ]; then
+          cat "${{ inputs.markdown }}" >> "$GITHUB_STEP_SUMMARY"
+        fi

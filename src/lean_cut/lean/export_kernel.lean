@@ -1,0 +1,645 @@
+import Lean
+
+open Lean Meta
+
+structure BinderAudit where
+  name : String
+  typeHead : String
+  isProp : Bool
+  isExplicit : Bool
+  usedInType : Bool
+  usedInProof : Bool
+  usedInProofRaw : Bool
+  deriving ToJson
+
+structure StructFieldAudit where
+  binderName : String
+  structName : String
+  allFields : Array String
+  usedFieldsInProof : Array String
+  unusedFieldsInProof : Array String
+  usedFieldsInType : Array String
+  escapedWholeInProof : Bool
+  escapedWholeInType : Bool
+  deriving ToJson
+
+structure HotSubterm where
+  head : String
+  subtreeNodes : Nat
+  directParents : Nat
+  deriving ToJson
+
+structure DefAudit where
+  name : String
+  module : String
+  kind : String
+  isPropDef : Bool
+  explicitParamCount : Nat
+  liveExplicitParams : Nat
+  isConstTrue : Bool
+  isConstFalse : Bool
+  isConstantBody : Bool
+  isUnsafe : Bool
+  hasImplementedBy : Bool
+  hasExtern : Bool
+  deriving ToJson
+
+structure TheoremAudit where
+  name : String
+  module : String
+  kind : String
+  dagNodes : Nat
+  treeNodes : Nat
+  hotSubterm : Option HotSubterm
+  binders : Array BinderAudit
+  unusedPropBinders : Array String
+  deadBindingPropBinders : Array String
+  structAudits : Array StructFieldAudit
+  usesFalseElim : Bool
+  usesDecide : Bool
+  usesNativeDecide : Bool
+  isTrivialBody : Bool
+  unsafeDeps : Array String
+  implementedByDeps : Array String
+  externDeps : Array String
+  axioms : Array String
+  proofConsts : Array String
+  typeConsts : Array String
+  deriving ToJson
+
+def hasSubstr (s sub : String) : Bool :=
+  (s.splitOn sub).length > 1
+
+def exprHeadName (e : Expr) : String :=
+  match e.consumeMData.getAppFn.consumeMData with
+  | .const n _ => n.toString
+  | .lam .. => "<lam>"
+  | .forallE .. => "<forall>"
+  | .letE .. => "<let>"
+  | .proj s i _ => s!"{s}.#{i}"
+  | .bvar _ => "<bvar>"
+  | .fvar _ => "<fvar>"
+  | .lit _ => "<lit>"
+  | .sort _ => "<sort>"
+  | _ => "<expr>"
+
+/-- Count distinct Expr subterms (DAG nodes), unfolded tree size (capped at 10^9),
+    and the highest-impact shared subterm causing SW10 blowup. -/
+def measureExpr (e : Expr) : Nat × Nat × Option HotSubterm :=
+  let cap : Nat := 1000000000
+  let rec go (e : Expr) (memo : Std.HashMap Expr Nat) : Nat × Std.HashMap Expr Nat :=
+    match memo[e]? with
+    | some sz => (sz, memo)
+    | none =>
+      let (sz, memo) := match e with
+        | .app f a =>
+          let (s1, m1) := go f memo
+          let (s2, m2) := go a m1
+          (min cap (1 + s1 + s2), m2)
+        | .lam _ t b _ =>
+          let (s1, m1) := go t memo
+          let (s2, m2) := go b m1
+          (min cap (1 + s1 + s2), m2)
+        | .forallE _ t b _ =>
+          let (s1, m1) := go t memo
+          let (s2, m2) := go b m1
+          (min cap (1 + s1 + s2), m2)
+        | .letE _ t v b _ =>
+          let (s1, m1) := go t memo
+          let (s2, m2) := go v m1
+          let (s3, m3) := go b m2
+          (min cap (1 + s1 + s2 + s3), m3)
+        | .mdata _ b =>
+          let (s1, m1) := go b memo
+          (min cap (1 + s1), m1)
+        | .proj _ _ b =>
+          let (s1, m1) := go b memo
+          (min cap (1 + s1), m1)
+        | _ => (1, memo)
+      (sz, memo.insert e sz)
+  let (treeSz, memo) := go e {}
+  -- Count direct parent occurrences across unique DAG nodes to locate SW10 hotspots
+  let inc (m : Std.HashMap Expr Nat) (child : Expr) : Std.HashMap Expr Nat :=
+    m.insert child (m.getD child 0 + 1)
+  let parents : Std.HashMap Expr Nat := Id.run do
+    let mut p : Std.HashMap Expr Nat := {}
+    for (node, _) in memo.toList do
+      match node with
+      | .app f a => p := inc (inc p f) a
+      | .lam _ t b _ => p := inc (inc p t) b
+      | .forallE _ t b _ => p := inc (inc p t) b
+      | .letE _ t v b _ => p := inc (inc (inc p t) v) b
+      | .mdata _ b => p := inc p b
+      | .proj _ _ b => p := inc p b
+      | _ => pure ()
+    return p
+  let hot : Option HotSubterm := Id.run do
+    let mut bestScore : Nat := 0
+    let mut best : Option HotSubterm := none
+    for (node, parCnt) in parents.toList do
+      if parCnt >= 2 then
+        let sz := memo.getD node 1
+        if sz >= 15 then
+          let score := (parCnt - 1) * sz
+          if score > bestScore then
+            bestScore := score
+            best := some { head := exprHeadName node, subtreeNodes := sz, directParents := parCnt }
+    return best
+  (memo.size, treeSz, hot)
+
+/-- Liveness check for loose de Bruijn index `idx` in kernel Expr `e`.
+    Ignores dead `letE` bindings and dead beta-redexes (`have _ := h; body` or transitive
+    chains `have h1 := h; have _ := h1; body` whose result is never live in `body`).
+    Memoized over `(Expr × Nat)` to stay linear in DAG size even on 100x blowup proofs. -/
+partial def hasLiveLooseBVarM (e : Expr) (idx : Nat) : StateM (Std.HashMap (Expr × Nat) Bool) Bool := do
+  if !e.hasLooseBVar idx then
+    return false
+  let key := (e, idx)
+  if let some res := (← get)[key]? then
+    return res
+  let res ← match e with
+    | .bvar j => pure (j == idx)
+    | .mdata _ b => hasLiveLooseBVarM b idx
+    | .proj _ _ b => hasLiveLooseBVarM b idx
+    | .lam _ t b _ => do
+      if ← hasLiveLooseBVarM t idx then pure true
+      else hasLiveLooseBVarM b (idx + 1)
+    | .forallE _ t b _ => do
+      if ← hasLiveLooseBVarM t idx then pure true
+      else hasLiveLooseBVarM b (idx + 1)
+    | .letE _ t v b _ => do
+      let bodyUsesLet ← hasLiveLooseBVarM b 0
+      if bodyUsesLet then
+        if ← hasLiveLooseBVarM t idx then pure true
+        else if ← hasLiveLooseBVarM v idx then pure true
+        else hasLiveLooseBVarM b (idx + 1)
+      else
+        hasLiveLooseBVarM b (idx + 1)
+    | .app f a => do
+      match f.consumeMData with
+      | .lam _ t inner _ =>
+        let bodyUsesArg ← hasLiveLooseBVarM inner 0
+        if bodyUsesArg then
+          if ← hasLiveLooseBVarM t idx then pure true
+          else if ← hasLiveLooseBVarM a idx then pure true
+          else hasLiveLooseBVarM inner (idx + 1)
+        else
+          hasLiveLooseBVarM inner (idx + 1)
+      | _ =>
+        if ← hasLiveLooseBVarM f idx then pure true
+        else hasLiveLooseBVarM a idx
+    | _ => pure false
+  modify fun m => m.insert key res
+  return res
+
+def hasLiveLooseBVar (e : Expr) (idx : Nat) : Bool :=
+  (hasLiveLooseBVarM e idx).run' {}
+
+/-- Strip `k` nested lambdas from `e`, returning `some body` if at least `k` lambdas exist. -/
+def peelKLams (k : Nat) (e : Expr) : Option Expr :=
+  match k with
+  | 0 => some e
+  | k' + 1 =>
+    match e.consumeMData with
+    | .lam _ _ b _ => peelKLams k' b
+    | _ => none
+
+structure FieldScanState where
+  visited : Std.HashSet (Expr × Nat)
+  usedFields : Array Bool
+  escapedWhole : Bool
+
+/-- Sound kernel-level field projection analysis for a structure binder `bvar idx : structName`.
+    Detects direct `.proj`, projection function calls (`S.field ... x`), and `casesOn`/`rec`
+    destructuring (`let ⟨f0, f1, ...⟩ := x; body`). If `x` ever escapes as an opaque whole
+    value into any other expression, conservatively sets `escapedWhole := true` (zero false positives). -/
+partial def scanStructFields (env : Environment) (structName : Name) (fieldNames : Array Name)
+    (e : Expr) (idx : Nat) : Array Bool × Bool :=
+  let numFields := fieldNames.size
+  let projMap : Std.HashMap Name Nat := Id.run do
+    let mut m : Std.HashMap Name Nat := {}
+    for i in [:numFields] do
+      if let some pfn := getProjFnForField? env structName fieldNames[i]! then
+        m := m.insert pfn i
+    return m
+  let casesOnName := structName ++ `casesOn
+  let recName := structName ++ `rec
+  let rec go (e : Expr) (idx : Nat) : StateM FieldScanState Unit := do
+    if !e.hasLooseBVar idx then return
+    if (← get).escapedWhole then return
+    let key := (e, idx)
+    if (← get).visited.contains key then return
+    modify fun s => { s with visited := s.visited.insert key }
+    match e with
+    | .bvar j =>
+      if j == idx then
+        modify fun s => { s with escapedWhole := true }
+    | .mdata _ b => go b idx
+    | .proj pStruct fIdx b =>
+      if pStruct == structName && b.consumeMData == .bvar idx then
+        if fIdx < numFields then
+          modify fun s => { s with usedFields := s.usedFields.set! fIdx true }
+        else
+          modify fun s => { s with escapedWhole := true }
+      else
+        go b idx
+    | .lam _ t b _ =>
+      go t idx
+      go b (idx + 1)
+    | .forallE _ t b _ =>
+      go t idx
+      go b (idx + 1)
+    | .letE _ t v b _ =>
+      if hasLiveLooseBVar b 0 then
+        go t idx
+        go v idx
+        go b (idx + 1)
+      else
+        go b (idx + 1)
+    | .app f a =>
+      match f.consumeMData with
+      | .lam _ t inner _ =>
+        if hasLiveLooseBVar inner 0 then
+          go t idx
+          go a idx
+          go inner (idx + 1)
+        else
+          go inner (idx + 1)
+      | _ =>
+        let fn := e.getAppFn.consumeMData
+        let args := e.getAppArgs
+        match fn with
+        | .const cname _ =>
+          -- Case 1: Projection function `S.field ... x`
+          if args.size > 0 && args.back!.consumeMData == .bvar idx then
+            if let some fIdx := projMap[cname]? then
+              for i in [:args.size - 1] do
+                go args[i]! idx
+              modify fun s => { s with usedFields := s.usedFields.set! fIdx true }
+              return
+          -- Case 2: `S.casesOn ... x (fun f0 ... f_{k-1} => body)`
+          if cname == casesOnName && args.size >= 2 then
+            let major := args[args.size - 2]!
+            let minor := args[args.size - 1]!
+            if major.consumeMData == .bvar idx then
+              if let some body := peelKLams numFields minor then
+                for i in [:args.size - 2] do
+                  go args[i]! idx
+                for fi in [:numFields] do
+                  if hasLiveLooseBVar body (numFields - 1 - fi) then
+                    modify fun s => { s with usedFields := s.usedFields.set! fi true }
+                go body (idx + numFields)
+                return
+          -- Case 3: `S.rec ... (fun f0 ... f_{k-1} => body) x`
+          if cname == recName && args.size >= 2 then
+            let minor := args[args.size - 2]!
+            let major := args[args.size - 1]!
+            if major.consumeMData == .bvar idx then
+              if let some body := peelKLams numFields minor then
+                for i in [:args.size - 2] do
+                  go args[i]! idx
+                for fi in [:numFields] do
+                  if hasLiveLooseBVar body (numFields - 1 - fi) then
+                    modify fun s => { s with usedFields := s.usedFields.set! fi true }
+                go body (idx + numFields)
+                return
+          -- Case 4: Compiler-abstracted `._proof_` helper (e.g. generated by `omega`/`decide`)
+          if hasSubstr cname.toString "._proof_" then
+            if let some (.thmInfo subTi) := env.find? cname then
+              let mut ok := true
+              for argIdx in [:args.size] do
+                if args[argIdx]!.consumeMData == .bvar idx then
+                  -- Follow the `argIdx`-th lambda binder of `subTi.value`
+                  match peelKLams (argIdx + 1) subTi.value with
+                  | some subBody =>
+                    let (subUsed, subEsc) := scanStructFields env structName fieldNames subBody 0
+                    if subEsc then ok := false
+                    for fi in [:numFields] do
+                      if subUsed[fi]! then
+                        modify fun s => { s with usedFields := s.usedFields.set! fi true }
+                  | none => ok := false
+                else if args[argIdx]!.hasLooseBVar idx then
+                  go args[argIdx]! idx
+              if !ok then
+                modify fun s => { s with escapedWhole := true }
+              return
+          -- General constant application
+          go f idx
+          go a idx
+        | _ =>
+          go f idx
+          go a idx
+    | _ => pure ()
+  let initState : FieldScanState := {
+    visited := {}
+    usedFields := Array.replicate numFields false
+    escapedWhole := false
+  }
+  let (_, st) := (go e idx).run initState
+  (st.usedFields, st.escapedWhole)
+
+/-- Walk top-level forallE binders of type paired with lambda binders of proof value.
+    Checks live Prop usage AND structure field projection usage (Level 2). -/
+partial def auditBinders (thmName : Name) (ty : Expr) (val : Expr) : MetaM (Array BinderAudit × Array StructFieldAudit) := do
+  let env ← getEnv
+  let rec loop (ty val : Expr) (bAcc : Array BinderAudit) (sAcc : Array StructFieldAudit)
+      : MetaM (Array BinderAudit × Array StructFieldAudit) := do
+    match ty with
+    | .forallE n d b bi =>
+      let propFlag ← try
+        isProp d
+      catch _ =>
+        pure false
+      let explicitFlag := bi == .default
+      let usedInType := b.hasLooseBVar 0
+      match val with
+      | .lam _ _ vb _ =>
+        let usedInProofRaw := vb.hasLooseBVar 0
+        let usedInProof := if usedInProofRaw then hasLiveLooseBVar vb 0 else false
+        let typeHeadStr := match d.getAppFn.consumeMData with
+          | .const cn _ => cn.toString
+          | _ => ""
+        let entry : BinderAudit := {
+          name := n.toString
+          typeHead := typeHeadStr
+          isProp := propFlag
+          isExplicit := explicitFlag
+          usedInType := usedInType
+          usedInProof := usedInProof
+          usedInProofRaw := usedInProofRaw
+        }
+        -- Level 2: Structure field projection audit on non-Prop, non-typeclass structures with >= 2 fields
+        -- Skip auto-generated structure field accessor theorems (`thmName == sName ++ field`).
+        let sAcc' := Id.run do
+          if !propFlag && bi != .instImplicit then
+            match d.getAppFn.consumeMData with
+            | .const sName _ =>
+              if !isClass env sName then
+                if let some sinfo := getStructureInfo? env sName then
+                  let isProjThm := sinfo.fieldNames.any fun fn => thmName == sName ++ fn
+                  if sinfo.fieldNames.size >= 2 && !isProjThm then
+                    let fNames := sinfo.fieldNames
+                    let (usedProofFlags, escProof) := scanStructFields env sName fNames vb 0
+                    let (usedTypeFlags, escType) := scanStructFields env sName fNames b 0
+                    let mut allF : Array String := #[]
+                    let mut usedP : Array String := #[]
+                    let mut unusedP : Array String := #[]
+                    let mut usedT : Array String := #[]
+                    for i in [:fNames.size] do
+                      let fn := fNames[i]!.toString
+                      allF := allF.push fn
+                      if usedProofFlags[i]! then usedP := usedP.push fn else unusedP := unusedP.push fn
+                      if usedTypeFlags[i]! then usedT := usedT.push fn
+                    return sAcc.push {
+                      binderName := n.toString
+                      structName := sName.toString
+                      allFields := allF
+                      usedFieldsInProof := usedP
+                      unusedFieldsInProof := unusedP
+                      usedFieldsInType := usedT
+                      escapedWholeInProof := escProof
+                      escapedWholeInType := escType
+                    }
+            | _ => pure ()
+          return sAcc
+        withLocalDecl n bi d fun fvar =>
+          loop (b.instantiate1 fvar) (vb.instantiate1 fvar) (bAcc.push entry) sAcc'
+      | _ =>
+        -- Proof term is eta-contracted: stop binder pairing conservatively (zero false positives)
+        pure (bAcc, sAcc)
+    | _ => pure (bAcc, sAcc)
+  loop ty val #[] #[]
+
+/-- Audit a target-module definition (`def`) for specification degeneracy (Level 1):
+    constant `True`/`False` predicates or functions ignoring all explicit arguments. -/
+partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : Environment) : MetaM DefAudit := do
+  let rec loop (ty val : Expr) (expCnt liveExp : Nat) : MetaM (Nat × Nat × Expr × Bool) := do
+    match ty with
+    | .forallE n d b bi =>
+      let isExp := bi == .default
+      match val with
+      | .lam _ _ vb _ =>
+        let live := hasLiveLooseBVar vb 0
+        let expCnt' := if isExp then expCnt + 1 else expCnt
+        let liveExp' := if isExp && live then liveExp + 1 else liveExp
+        withLocalDecl n bi d fun fvar =>
+          loop (b.instantiate1 fvar) (vb.instantiate1 fvar) expCnt' liveExp'
+      | _ =>
+        let pFlag ← try isProp ty catch _ => pure false
+        pure (expCnt, liveExp, val, pFlag)
+    | _ =>
+      let pFlag ← try isProp ty catch _ => pure false
+      pure (expCnt, liveExp, val, pFlag)
+  let (expCnt, liveExp, body, retIsProp) ← loop di.type di.value 0 0
+  let rec stripDead : Expr → Expr
+    | .mdata _ b => stripDead b
+    | x@(.letE _ _ _ b _) => if !hasLiveLooseBVar b 0 then stripDead b else x
+    | x@(.app f _) =>
+      match f.consumeMData with
+      | .lam _ _ b _ => if !hasLiveLooseBVar b 0 then stripDead b else x
+      | _ => x
+    | x => x
+  let core := stripDead body
+  let isTrue := core == .const ``True []
+  let isFalse := core == .const ``False []
+  let isConstBody := (expCnt > 0 && liveExp == 0) || isTrue || isFalse
+  let cinfo := env.find? name
+  let isUns := match cinfo with | some ci => ci.isUnsafe | none => false
+  let hasImpl := (Compiler.getImplementedBy? env name).isSome
+  let hasExt := isExtern env name
+  pure {
+    name := name.toString
+    module := modName.toString
+    kind := "def"
+    isPropDef := retIsProp
+    explicitParamCount := expCnt
+    liveExplicitParams := liveExp
+    isConstTrue := isTrue
+    isConstFalse := isFalse
+    isConstantBody := isConstBody
+    isUnsafe := isUns
+    hasImplementedBy := hasImpl
+    hasExtern := hasExt
+  }
+
+/-- Walk transitive constant dependencies of `roots` to detect `unsafe`, target-local
+    `@[implemented_by]`, and target-local `@[extern]` trust-boundary leaks. -/
+def scanTrustLeaks (env : Environment) (modMap : Std.HashMap Nat Name)
+    (isTargetMod : Name → Bool) (roots : Array Name)
+    : Array String × Array String × Array String := Id.run do
+  let mut visited : Std.HashSet Name := {}
+  let mut stack : Array Name := roots
+  let mut unsafeArr : Array String := #[]
+  let mut implArr : Array String := #[]
+  let mut extArr : Array String := #[]
+  while !stack.isEmpty do
+    let c := stack.back!
+    stack := stack.pop
+    if visited.contains c then continue
+    visited := visited.insert c
+    let some ci := env.find? c | continue
+    let inTarget := match env.getModuleIdxFor? c with
+      | some idx => match modMap[idx.toNat]? with | some mn => isTargetMod mn | none => false
+      | none => false
+    if ci.isUnsafe then
+      unsafeArr := unsafeArr.push c.toString
+    if inTarget then
+      if (Compiler.getImplementedBy? env c).isSome then
+        implArr := implArr.push c.toString
+      if isExtern env c then
+        extArr := extArr.push c.toString
+    -- Traverse further into target-module constants (and immediate type/value refs)
+    if inTarget then
+      for nxt in ci.type.getUsedConstants do
+        if !visited.contains nxt then stack := stack.push nxt
+      if let some v := ci.value? then
+        for nxt in v.getUsedConstants do
+          if !visited.contains nxt then stack := stack.push nxt
+  return (unsafeArr, implArr, extArr)
+
+def isAuxName (n : Name) : Bool :=
+  let s := n.toString
+  let userPriv := isPrivateName n
+  (n.isInternal && !userPriv) ||
+  hasSubstr s "._" ||
+  s.endsWith ".rec" ||
+  s.endsWith ".recOn" ||
+  s.endsWith ".casesOn" ||
+  s.endsWith ".noConfusion" ||
+  s.endsWith ".noConfusionType" ||
+  s.endsWith ".below" ||
+  s.endsWith ".ibelow" ||
+  s.endsWith ".brecOn" ||
+  s.endsWith ".binductionOn" ||
+  s.endsWith ".inj" ||
+  s.endsWith ".injEq" ||
+  s.endsWith ".sizeOf_spec" ||
+  s.endsWith ".eq_def" ||
+  s.endsWith ".ctorIdx" ||
+  s.endsWith ".toCtorIdx" ||
+  hasSubstr s ".match_" ||
+  hasSubstr s ".proof_"
+
+partial def isTrivialExpr (e : Expr) : Bool :=
+  let rec strip : Expr → Expr
+    | .lam _ _ b _ => strip b
+    | .mdata _ b => strip b
+    | x@(.letE _ _ _ b _) => if !hasLiveLooseBVar b 0 then strip b else x
+    | x@(.app f _) =>
+      match f.consumeMData with
+      | .lam _ _ b _ => if !hasLiveLooseBVar b 0 then strip b else x
+      | _ => x
+    | x => x
+  let core := strip e
+  let fn := core.getAppFn
+  match fn with
+  | .const n _ =>
+    n == ``Eq.refl || n == ``rfl || n == ``True.intro || n == ``HEq.refl || n == ``Iff.rfl
+  | _ => false
+
+def main (args : List String) : IO Unit := do
+  if args.isEmpty then
+    IO.eprintln "Usage: lake env lean --run export_kernel.lean <Module1> [Module2 ...]"
+    IO.Process.exit 1
+  initSearchPath (← findSysroot)
+  let imports := args.toArray.map fun m => { module := m.toName, importAll := true : Import }
+  let env ← importModules imports {}
+  let targetPrefixes := args.map fun m => m.toName
+
+  let matchesTarget (modName : Name) : Bool :=
+    targetPrefixes.any fun p => p == modName || p.isPrefixOf modName
+
+  let mut modMap : Std.HashMap Nat Name := {}
+  for idx in [:env.header.moduleNames.size] do
+    modMap := modMap.insert idx env.header.moduleNames[idx]!
+
+  let ctx : Core.Context := { fileName := "<audit>", fileMap := default, maxHeartbeats := 0 }
+  let state : Core.State := { env := env }
+
+  let action : CoreM Unit := do
+    for (name, cinfo) in env.constants.map₁.toList do
+      if isAuxName name then continue
+      let some modIdx := env.getModuleIdxFor? name | continue
+      let some modName := modMap[modIdx.toNat]? | continue
+      if !matchesTarget modName then continue
+      match cinfo with
+      | .thmInfo ti =>
+        let (dagN, treeN, hot) := measureExpr ti.value
+        let (binders, structAudits) ← (auditBinders name ti.type ti.value).run'
+        let unusedProps := binders.filterMap fun b =>
+          if b.isProp && !b.usedInType && !b.usedInProof then some b.name else none
+        let deadBindingProps := binders.filterMap fun b =>
+          if b.isProp && !b.usedInType && !b.usedInProof && b.usedInProofRaw then some b.name else none
+        let pConsts := ti.value.getUsedConstants
+        let tConsts := ti.type.getUsedConstants
+        let usesFalse := pConsts.any fun c =>
+          c == ``False.elim || c == ``False.rec || c == ``absurd || c == ``Empty.elim
+        let usesDec := pConsts.any fun c =>
+          c == ``of_decide_eq_true || c == ``of_decide_eq_false || hasSubstr c.toString "decide"
+        let axArr ← try
+            Lean.collectAxioms name
+          catch _ =>
+            pure #[]
+        let axStrs := axArr.map (·.toString)
+        let usesNative := axStrs.any fun a =>
+          a == "Lean.ofReduceBool" || a == "Lean.trustCompiler" || hasSubstr a "._native.native_decide."
+        let (unsafeD, implD, extD) := scanTrustLeaks env modMap matchesTarget (tConsts ++ pConsts)
+        let recObj : TheoremAudit := {
+          name := name.toString
+          module := modName.toString
+          kind := "thm"
+          dagNodes := dagN
+          treeNodes := treeN
+          hotSubterm := hot
+          binders := binders
+          unusedPropBinders := unusedProps
+          deadBindingPropBinders := deadBindingProps
+          structAudits := structAudits
+          usesFalseElim := usesFalse
+          usesDecide := usesDec
+          usesNativeDecide := usesNative
+          isTrivialBody := isTrivialExpr ti.value
+          unsafeDeps := unsafeD
+          implementedByDeps := implD
+          externDeps := extD
+          axioms := axStrs
+          proofConsts := pConsts.map (·.toString)
+          typeConsts := tConsts.map (·.toString)
+        }
+        IO.println (toJson recObj).compress
+      | .defnInfo di =>
+        -- Export target-module definitions so Level 1 can detect collapsed/vacuous specs
+        let defObj ← (auditDef name modName di env).run'
+        IO.println (toJson defObj).compress
+      | .axiomInfo ai =>
+        let tConsts := ai.type.getUsedConstants
+        let recObj : TheoremAudit := {
+          name := name.toString
+          module := modName.toString
+          kind := "axiom"
+          dagNodes := 1
+          treeNodes := 1
+          hotSubterm := none
+          binders := #[]
+          unusedPropBinders := #[]
+          deadBindingPropBinders := #[]
+          structAudits := #[]
+          usesFalseElim := false
+          usesDecide := false
+          usesNativeDecide := false
+          isTrivialBody := false
+          unsafeDeps := #[]
+          implementedByDeps := #[]
+          externDeps := #[]
+          axioms := #[name.toString]
+          proofConsts := #[]
+          typeConsts := tConsts.map (·.toString)
+        }
+        IO.println (toJson recObj).compress
+      | _ => continue
+
+  match ← (action.run ctx state).toIO' with
+  | .ok _ => pure ()
+  | .error e =>
+    IO.eprintln s!"[export_kernel] CoreM error: {← e.toMessageData.toString}"
+    IO.Process.exit 2

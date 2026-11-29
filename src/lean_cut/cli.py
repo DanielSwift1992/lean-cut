@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for lean-cut.
+
+Subcommands:
+  lean-cut run [--project DIR] [--no-lake] [--label NAME] [--cert PATH] [--markdown PATH] [--save-jsonl PATH] [--strict] MODULE [MODULE ...]
+  lean-cut audit JSONL [LABEL] [--cert PATH] [--markdown PATH] [--strict]
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from lean_cut.auditor import (
+    analyze,
+    build_certificate_json,
+    build_markdown_report,
+    print_text_report,
+)
+
+
+def exporter_path() -> Path:
+    p = Path(__file__).resolve().parent / "lean" / "export_kernel.lean"
+    if not p.exists():
+        raise FileNotFoundError(f"Bundled export_kernel.lean not found at {p}")
+    return p
+
+
+def run_export_and_audit(args: argparse.Namespace) -> int:
+    project_dir = Path(args.project).resolve()
+    if not project_dir.is_dir():
+        print(f"error: project directory does not exist: {project_dir}", file=sys.stderr)
+        return 2
+
+    exp = exporter_path()
+    has_lakefile = (project_dir / "lakefile.lean").exists() or (project_dir / "lakefile.toml").exists()
+    use_lake = (not args.no_lake) and has_lakefile
+
+    cmd = (
+        ["lake", "env", "lean", "--run", str(exp), *args.modules]
+        if use_lake
+        else ["lean", "--run", str(exp), *args.modules]
+    )
+
+    env = os.environ.copy()
+    if args.lean_path:
+        env["LEAN_PATH"] = args.lean_path
+
+    if args.save_jsonl:
+        jsonl_path = Path(args.save_jsonl).resolve()
+        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        cleanup = False
+    else:
+        tmp = tempfile.NamedTemporaryFile(prefix="lean_cut_", suffix=".jsonl", delete=False)
+        jsonl_path = Path(tmp.name)
+        tmp.close()
+        cleanup = True
+
+    try:
+        with open(jsonl_path, "w", encoding="utf-8") as out_f:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(project_dir),
+                env=env,
+                stdout=out_f,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        if proc.returncode != 0:
+            print(f"error: Lean kernel export failed (exit {proc.returncode}):", file=sys.stderr)
+            if proc.stderr:
+                print(proc.stderr, file=sys.stderr)
+            # Also surface first few lines of stdout in case Lean printed diagnostics there
+            with open(jsonl_path, encoding="utf-8") as f:
+                head = "".join(f.readlines()[:20])
+            if head and not head.lstrip().startswith("{"):
+                print(head, file=sys.stderr)
+            return 2
+
+        label = args.label or f"{project_dir.name} ({', '.join(args.modules)})"
+        return emit_report(
+            jsonl_path=str(jsonl_path),
+            label=label,
+            cert_path=args.cert,
+            md_path=args.markdown,
+            strict=args.strict,
+            include_aux=args.include_aux,
+            quiet=args.quiet,
+        )
+    finally:
+        if cleanup and jsonl_path.exists():
+            jsonl_path.unlink(missing_ok=True)
+
+
+def emit_report(
+    jsonl_path: str,
+    label: str,
+    cert_path: str | None,
+    md_path: str | None,
+    strict: bool,
+    include_aux: bool,
+    quiet: bool = False,
+) -> int:
+    res = analyze(jsonl_path, label, include_aux=include_aux)
+    if not quiet:
+        print_text_report(res)
+
+    if cert_path:
+        cert = build_certificate_json(res)
+        Path(cert_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(cert_path, "w", encoding="utf-8") as f:
+            json.dump(cert, f, indent=2, sort_keys=True)
+        if not quiet:
+            print(f"\n[Level 4] Wrote Cut Certificate JSON -> {cert_path}")
+
+    if md_path:
+        md = build_markdown_report(res)
+        Path(md_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(md_path, "w", encoding="utf-8") as f:
+            f.write(md)
+        if not quiet:
+            print(f"[Level 4] Wrote Markdown Report -> {md_path}")
+
+    if strict and res["verdict"] == "FAIL":
+        return 1
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lean-cut",
+        description="Kernel-level proof integrity auditor and CI gate for Lean 4.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser(
+        "run",
+        help="Export compiled .olean kernel terms from a Lean 4 project and run the 4-level audit.",
+    )
+    p_run.add_argument("modules", nargs="+", help="Root Lean module names to audit (e.g. MyLib)")
+    p_run.add_argument("--project", default=".", help="Path to compiled Lean 4 project (default: .)")
+    p_run.add_argument("--no-lake", action="store_true", help="Invoke `lean` directly instead of `lake env lean`")
+    p_run.add_argument("--lean-path", default=None, help="Optional LEAN_PATH override when using --no-lake")
+    p_run.add_argument("--label", default=None, help="Display label for the report and certificate")
+    p_run.add_argument("--cert", default=None, help="Write deterministic Cut Certificate JSON to path")
+    p_run.add_argument("--markdown", default=None, help="Write GitHub-ready Markdown summary to path")
+    p_run.add_argument("--save-jsonl", default=None, help="Persist raw exported kernel JSONL to path")
+    p_run.add_argument("--strict", action="store_true", help="Exit with code 1 when verdict is FAIL")
+    p_run.add_argument("--include-aux", action="store_true", help="Include compiler-generated aux lemmas")
+    p_run.add_argument("--quiet", action="store_true", help="Suppress stdout text report")
+
+    p_aud = sub.add_parser(
+        "audit",
+        help="Audit a previously exported kernel JSONL file.",
+    )
+    p_aud.add_argument("jsonl_path", help="Path to kernel JSONL file")
+    p_aud.add_argument("label", nargs="?", default="Lean Project", help="Display label")
+    p_aud.add_argument("--cert", default=None, help="Write deterministic Cut Certificate JSON to path")
+    p_aud.add_argument("--markdown", default=None, help="Write GitHub-ready Markdown summary to path")
+    p_aud.add_argument("--strict", action="store_true", help="Exit with code 1 when verdict is FAIL")
+    p_aud.add_argument("--include-aux", action="store_true", help="Include compiler-generated aux lemmas")
+    p_aud.add_argument("--quiet", action="store_true", help="Suppress stdout text report")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        code = run_export_and_audit(args)
+    else:
+        code = emit_report(
+            jsonl_path=args.jsonl_path,
+            label=args.label,
+            cert_path=args.cert,
+            md_path=args.markdown,
+            strict=args.strict,
+            include_aux=args.include_aux,
+            quiet=args.quiet,
+        )
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
