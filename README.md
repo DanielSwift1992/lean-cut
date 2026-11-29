@@ -55,7 +55,7 @@ PYTHONPATH=src python3 -m lean_cut run --project /path/to/your-lean-project MyRo
   run: lake build
 
 - name: Run lean-cut kernel integrity gate
-  uses: ./ # replace with your-org/lean-cut@v0.1.0 once published
+  uses: DanielSwift1992/lean-cut@main
   with:
     project: "."
     modules: "MyRootModule"

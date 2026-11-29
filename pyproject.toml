@@ -22,6 +22,10 @@ classifiers = [
 [project.scripts]
 lean-cut = "lean_cut.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/DanielSwift1992/lean-cut"
+Repository = "https://github.com/DanielSwift1992/lean-cut"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
