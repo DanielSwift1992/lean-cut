@@ -47,7 +47,8 @@ def analyze_boundary(
 
     defs_by_name = {d["name"]: d for d in raw_defs}
     prop_def_names = {d["name"] for d in raw_defs if d.get("isPropDef")}
-    exec_def_names = {d["name"] for d in raw_defs if not d.get("isPropDef")}
+    proj_fn_names = {d["name"] for d in raw_defs if d.get("isProjFn")}
+    exec_def_names = {d["name"] for d in raw_defs if not d.get("isPropDef") and not d.get("isProjFn")}
 
     resolved_entries, missing_entries = _resolve_entries(defs_by_name, entries)
 
@@ -69,15 +70,17 @@ def analyze_boundary(
                 q.append(nxt)
 
     reachable = [n for n in sorted(shortest_path.keys()) if n in exec_def_names]
+    reachable_proj_count = sum(1 for n in shortest_path.keys() if n in proj_fn_names)
     reachable_set = set(reachable)
 
-    # 2. Identify clean theorems (no Level 1 failure)
+    # 2. Identify non-trivial clean theorems (no Level 1 failure AND not a syntactic self-identity e = e / True)
     bad_l1 = (
         {r["name"] for r in l1.get("sorry_hits", [])}
         | {r["name"] for _, r in l1.get("custom_ax_hits", [])}
         | {r["name"] for _, r in l1.get("spec_degen_hits", [])}
         | {r["name"] for r in l1.get("semantic_vacuous_hits", [])}
         | {r["name"] for r in l1.get("semantic_tautology_hits", [])}
+        | {r["name"] for r in thms if r.get("isSelfIdentityGoal")}
     )
     clean_thms = [r for r in thms if r["name"] not in bad_l1]
 
@@ -213,6 +216,7 @@ def analyze_boundary(
         "warn_reasons": warn_reasons,
         "counts": {
             "reachable_exec_defs": len(reachable),
+            "skipped_proj_fns": reachable_proj_count,
             "verified_defs": len(verified_defs),
             "trust_escapes": len(trust_escapes),
             "uncovered_defs": len(uncovered_defs),

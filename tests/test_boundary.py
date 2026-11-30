@@ -35,6 +35,9 @@ def main (s : String) : Nat :=
 theorem evalSpec_pos (x : Nat) : evalSpec x > 0 := by
   simp [evalSpec]
 
+-- Adversarial fake-coverage attempt: syntactic self-identity MUST NOT credit `evalFast`!
+theorem evalFast_fake_rfl (x : Nat) : evalFast x = evalFast x := rfl
+
 end SplitWorld
 """
 
@@ -139,6 +142,20 @@ class TestBoundaryCut(unittest.TestCase):
             self.assertIn("ConnectedWorld.evalSpec", verified)
             uncov_conn = {x["def"] for x in b_conn["uncovered_defs"]}
             self.assertIn("ConnectedWorld.parseInput", uncov_conn)
+
+            # 3. Verify `lean-cut diff` blocks NEW-EXEC-TRUST-ESCAPE & warns on coverage drop
+            from lean_cut.diff import compare_certificates
+            base_cert = td_path / "base_b.json"
+            head_cert = td_path / "head_b.json"
+            base_cert.write_text(json.dumps({"boundary": b_conn}), encoding="utf-8")
+            head_cert.write_text(json.dumps({"boundary": b_split}), encoding="utf-8")
+            d = compare_certificates(str(base_cert), str(head_cert))
+            self.assertEqual(d["verdict"], "FAIL")
+            reg_tags = {t for t, _ in d["regressions"]}
+            warn_tags = {t for t, _ in d["warnings"]}
+            self.assertIn("NEW-EXEC-TRUST-ESCAPE", reg_tags)
+            self.assertIn("NEW-DISCONNECTED-SPEC", warn_tags)
+            self.assertIn("BOUNDARY-COVERAGE-DROP", warn_tags)
 
 
 if __name__ == "__main__":

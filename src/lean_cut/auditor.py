@@ -22,7 +22,7 @@ import sys
 from collections import Counter, defaultdict
 
 EQ_LEMMA_RE = re.compile(
-    r"\.(eq_\d+|eq_unfold|induct|induct_unfolding|fun_cases|fun_cases_unfolding|match_\d+|proof_\d+)$"
+    r"\.(eq_\d+|eq_unfold|induct|induct_unfolding|fun_cases|fun_cases_unfolding|match_\d+|proof_\d+|congr_simp)$"
 )
 STD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 COMPILER_AXIOMS = {"Lean.ofReduceBool", "Lean.trustCompiler"}
@@ -177,6 +177,12 @@ def analyze(
         for r in thms
         if r.get("redundantPropBinders")
     ]
+    self_identity_hits = [
+        r for r in thms
+        if r.get("isSelfIdentityGoal")
+        and not r.get("isInstance", False)
+        and not any(tok in r["name"].split(".")[-1].lower() for tok in ("refl", "rfl", "trivial"))
+    ]
 
     ax_counts = Counter()
     for r in thms:
@@ -261,13 +267,18 @@ def analyze(
         if trans_imp_up:
             transitive_unused_implicit_prop.append((trans_imp_up, r))
 
-    # 2b. Whole-graph transitive structure field projection fixpoint (U6/U9)
+    # 2b. Whole-graph transitive structure field projection fixpoint across theorems AND defs (U6/U9)
     struct_slots: dict[tuple[str, int], tuple[dict, dict]] = {}
     for r in thms:
         for sa in r.get("structAudits", []):
             b_idx = sa.get("binderIndex")
             if b_idx is not None:
                 struct_slots[(r["name"], b_idx)] = (r, sa)
+    for d in defs:
+        for sa in d.get("structAudits", []):
+            b_idx = sa.get("binderIndex")
+            if b_idx is not None:
+                struct_slots[(d["name"], b_idx)] = (d, sa)
 
     eff_used_fields: dict[tuple[str, int], set[str]] = {}
     eff_escaped: dict[tuple[str, int], bool] = {}
@@ -398,6 +409,8 @@ def analyze(
         warn_reasons.append(f"{len(unused_implicit_prop)} theorem(s) with unused Prop typeclass binder")
     if transitive_unused_implicit_prop:
         warn_reasons.append(f"{len(transitive_unused_implicit_prop)} theorem(s) with transitively unused Prop typeclass binder")
+    if self_identity_hits:
+        warn_reasons.append(f"{len(self_identity_hits)} theorem(s) with syntactic self-identity goal (e = e / e ↔ e / True)")
     if struct_field_hits:
         warn_reasons.append(f"{len(struct_field_hits)} struct binder(s) with unused fields in proof")
     if bv_decide_hits and allow_bv_decide:
@@ -478,6 +491,7 @@ def analyze(
             "semantic_vacuous_hits": semantic_vacuous_hits,
             "semantic_tautology_hits": semantic_tautology_hits,
             "semantic_redundant_hits": semantic_redundant_hits,
+            "self_identity_hits": self_identity_hits,
             "false_elim_with_unused": false_elim_with_unused,
             "trivial_with_unused_prop": trivial_with_unused_prop,
         },
@@ -565,6 +579,10 @@ def print_text_report(res: dict):
         else:
             detail = f"jointly_droppable={jdrop}, minimal_core={mcore}"
         print(f"      ! SEMANTIC-REDUNDANT: {display_name(r['name'])} ({r['module']}): {detail}")
+    if l1.get("self_identity_hits"):
+        print(f"    Syntactic self-identity goals (e = e / e ↔ e / True): {len(l1['self_identity_hits'])}")
+        for r in l1["self_identity_hits"][:15]:
+            print(f"      ~ SELF-IDENTITY: {display_name(r['name'])} ({r['module']})")
     if l1["false_elim_with_unused"]:
         print(f"    Vacuous False.elim ignoring an explicit Prop hypothesis: {len(l1['false_elim_with_unused'])}")
         for exp_up, r in l1["false_elim_with_unused"][:10]:
@@ -688,6 +706,7 @@ def build_certificate_json(res: dict) -> dict:
                 for r in l1["semantic_vacuous_hits"]
             ],
             "semantic_tautology": [r["name"] for r in l1["semantic_tautology_hits"]],
+            "self_identity_goals": [r["name"] for r in l1.get("self_identity_hits", [])],
             "semantic_redundant": [
                 {
                     "theorem": r["name"],
@@ -781,7 +800,7 @@ def build_markdown_report(res: dict) -> str:
     if any([
         l1["sorry"], l1["custom_axioms"], l1["native_decide"], l1["bv_decide"],
         l1["trust_leaks"], l1["degenerate_specs"], l1["semantic_vacuous"],
-        l1["semantic_tautology"], l1["semantic_redundant"],
+        l1["semantic_tautology"], l1["semantic_redundant"], l1.get("self_identity_goals"),
     ]):
         lines.append("## Level 1 Findings (Spec, Semantic Cut & Trust Boundary)")
         for n in l1["sorry"]:
@@ -803,6 +822,8 @@ def build_markdown_report(res: dict) -> str:
             lines.append(f"- `SEMANTIC-VACUOUS`: `{display_name(n)}`{vc_s}")
         for n in l1["semantic_tautology"]:
             lines.append(f"- `TAUTOLOGY-GOAL`: `{display_name(n)}` (kernel proved conclusion without explicit Prop premises)")
+        for n in l1.get("self_identity_goals", [])[:20]:
+            lines.append(f"- `SELF-IDENTITY`: `{display_name(n)}` (syntactic `e = e`, `e ↔ e`, or `True` goal)")
         for item in l1["semantic_redundant"]:
             if item.get("vc111_overlap"):
                 lines.append(

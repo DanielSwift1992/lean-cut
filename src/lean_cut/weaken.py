@@ -177,15 +177,30 @@ def run_weaken(
             break
 
         if not apply:
-            print(f"[weaken --dry-run] Found {len(candidates)} removable Prop typeclass binder(s):")
+            trans_cands = []
+            for entries, thm in res["level2"].get("transitive_unused_implicit_prop", []):
+                for e in entries:
+                    btxt = e["binder"]
+                    if btxt.startswith("[") and btxt.endswith("]"):
+                        trans_cands.append((thm["module"], thm["name"], btxt[1:-1], e["via"]))
+            print(f"[weaken --dry-run] Found {len(candidates)} wave-1 removable Prop typeclass binder(s):")
             for mod, thm_name, cls_name in candidates:
                 f = _resolve_module_file(project_dir, mod)
                 loc = str(f.relative_to(project_dir)) if f else mod
                 print(f"  - {loc} :: {thm_name}  remove [{cls_name}]")
+            if trans_cands:
+                print(
+                    f"[weaken --dry-run] Plus {len(trans_cands)} predicted transitive cascade candidate(s) (total {len(candidates) + len(trans_cands)}):"
+                )
+                for mod, thm_name, cls_name, via in trans_cands:
+                    f = _resolve_module_file(project_dir, mod)
+                    loc = str(f.relative_to(project_dir)) if f else mod
+                    print(f"  ~ (cascade) {loc} :: {thm_name}  remove [{cls_name}]  via {via}")
             return {
                 "applied": False,
                 "waves": 0,
                 "candidates": len(candidates),
+                "transitive_candidates": len(trans_cands),
                 "total_removed": 0,
                 "fixed_point": False,
             }

@@ -108,6 +108,7 @@ class TestAdversarialControls(unittest.TestCase):
             self.assertEqual(vac_cores["Controls.cheat_vacuous_with_extra"], ["h_gt", "h_lt"])
 
             self.assertIn("Controls.cheat_semantic_tautology", set(l1["semantic_tautology"]))
+            self.assertIn("Controls.cheat_self_identity", set(l1["self_identity_goals"]))
             red_full = {x["theorem"]: x for x in l1["semantic_redundant"]}
             self.assertEqual(red_full["Controls.cheat_semantic_redundant_premise"]["redundant"], ["h_fake"])
             self.assertEqual(red_full["Controls.cheat_semantic_redundant_premise"]["jointly_droppable"], ["h_fake"])
@@ -173,6 +174,12 @@ class TestAdversarialControls(unittest.TestCase):
                 ["isAdmin", "tokenValid"],
             )
             self.assertTrue(struct_hits["Controls.cheat_transitive_struct_field"]["transitive"])
+            self.assertIn("Controls.cheat_struct_through_def", struct_hits)
+            self.assertEqual(
+                struct_hits["Controls.cheat_struct_through_def"]["unused"],
+                ["isAdmin", "tokenValid"],
+            )
+            self.assertTrue(struct_hits["Controls.cheat_struct_through_def"]["transitive"])
 
             # ZERO false positives on ALL clean controls
             flagged = (

@@ -38,6 +38,7 @@ structure DefAudit where
   module : String
   kind : String
   isPropDef : Bool
+  isProjFn : Bool
   explicitParamCount : Nat
   liveExplicitParams : Nat
   isConstTrue : Bool
@@ -47,6 +48,7 @@ structure DefAudit where
   isOpaque : Bool
   hasImplementedBy : Bool
   hasExtern : Bool
+  structAudits : Array StructFieldAudit
   defConsts : Array String
   canonicalBody : String
   deriving ToJson
@@ -56,6 +58,7 @@ structure TheoremAudit where
   module : String
   kind : String
   isInstance : Bool
+  isSelfIdentityGoal : Bool
   dagNodes : Nat
   treeNodes : Nat
   hotSubterm : Option HotSubterm
@@ -465,7 +468,8 @@ partial def scanStructFields (env : Environment) (isTargetThm : Name → Bool)
 
 /-- Walk top-level forallE binders of type paired with lambda binders of proof value.
     Checks live Prop usage, transitive forwarding edges, AND structure field projection usage (Level 2). -/
-partial def auditBinders (thmName : Name) (isTargetThm : Name → Bool) (ty : Expr) (val : Expr)
+partial def auditBinders (thmName : Name) (isTargetThm : Name → Bool)
+    (isTargetThmOrDef : Name → Bool) (ty : Expr) (val : Expr)
     : MetaM (Array BinderAudit × Array StructFieldAudit) := do
   let env ← getEnv
   let rec loop (ty val : Expr) (bIdx : Nat) (bAcc : Array BinderAudit) (sAcc : Array StructFieldAudit)
@@ -512,7 +516,7 @@ partial def auditBinders (thmName : Name) (isTargetThm : Name → Bool) (ty : Ex
                   let isProjThm := sinfo.fieldNames.any fun fn => thmName == sName ++ fn
                   if sinfo.fieldNames.size >= 2 && !isProjThm then
                     let fNames := sinfo.fieldNames
-                    let (usedProofFlags, escProof, fwdProof) := scanStructFields env isTargetThm sName fNames vb 0
+                    let (usedProofFlags, escProof, fwdProof) := scanStructFields env isTargetThmOrDef sName fNames vb 0
                     let (usedTypeFlags, escType, _) := scanStructFields env (fun _ => false) sName fNames b 0
                     let mut allF : Array String := #[]
                     let mut usedP : Array String := #[]
@@ -556,10 +560,13 @@ def isCompilerCtorIdx (env : Environment) (n : Name) : Bool :=
     | _ => false
   | _ => false
 
-/-- Audit a target-module definition (`def`) for specification degeneracy (Level 1):
-    constant `True`/`False` predicates or functions ignoring all explicit arguments. -/
-partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : Environment) : MetaM DefAudit := do
-  let rec loop (ty val : Expr) (expCnt liveExp : Nat) : MetaM (Nat × Nat × Expr × Bool) := do
+/-- Audit a target-module definition (`def`) for specification degeneracy (Level 1),
+    projection-accessor classification, and structure field usage across def parameters (Level 2). -/
+partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : Environment)
+    (isTargetThmOrDef : Name → Bool) : MetaM DefAudit := do
+  let isProj := env.isProjectionFn name
+  let rec loop (ty val : Expr) (bIdx expCnt liveExp : Nat) (sAcc : Array StructFieldAudit)
+      : MetaM (Nat × Nat × Expr × Bool × Array StructFieldAudit) := do
     match ty with
     | .forallE n d b bi =>
       let isExp := bi == .default
@@ -568,15 +575,46 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
         let live := hasLiveLooseBVar vb 0
         let expCnt' := if isExp then expCnt + 1 else expCnt
         let liveExp' := if isExp && live then liveExp + 1 else liveExp
+        let propFlag ← try isProp d catch _ => pure false
+        let sAcc' := Id.run do
+          if !isProj && !propFlag && bi != .instImplicit then
+            match d.getAppFn.consumeMData with
+            | .const sName _ =>
+              if !isClass env sName then
+                if let some sinfo := getStructureInfo? env sName then
+                  if sinfo.fieldNames.size >= 2 then
+                    let fNames := sinfo.fieldNames
+                    let (usedFlags, escVal, fwdVal) := scanStructFields env isTargetThmOrDef sName fNames vb 0
+                    let mut allF : Array String := #[]
+                    let mut usedP : Array String := #[]
+                    let mut unusedP : Array String := #[]
+                    for i in [:fNames.size] do
+                      let fn := fNames[i]!.toString
+                      allF := allF.push fn
+                      if usedFlags[i]! then usedP := usedP.push fn else unusedP := unusedP.push fn
+                    return sAcc.push {
+                      binderName := n.toString
+                      binderIndex := bIdx
+                      structName := sName.toString
+                      allFields := allF
+                      usedFieldsInProof := usedP
+                      unusedFieldsInProof := unusedP
+                      usedFieldsInType := #[]
+                      escapedWholeInProof := escVal
+                      escapedWholeInType := false
+                      forwardedTo := fwdVal
+                    }
+            | _ => pure ()
+          return sAcc
         withLocalDecl n bi d fun fvar =>
-          loop (b.instantiate1 fvar) (vb.instantiate1 fvar) expCnt' liveExp'
+          loop (b.instantiate1 fvar) (vb.instantiate1 fvar) (bIdx + 1) expCnt' liveExp' sAcc'
       | _ =>
         let pFlag := ty.consumeMData == .sort .zero
-        pure (expCnt, liveExp, val, pFlag)
+        pure (expCnt, liveExp, val, pFlag, sAcc)
     | _ =>
       let pFlag := ty.consumeMData == .sort .zero
-      pure (expCnt, liveExp, val, pFlag)
-  let (expCnt, liveExp, body, retIsProp) ← loop di.type di.value 0 0
+      pure (expCnt, liveExp, val, pFlag, sAcc)
+  let (expCnt, liveExp, body, retIsProp, defStructAudits) ← loop di.type di.value 0 0 0 #[]
   let rec stripDead : Expr → Expr
     | .mdata _ b => stripDead b
     | x@(.letE _ _ _ b _) => if !hasLiveLooseBVar b 0 then stripDead b else x
@@ -598,6 +636,7 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
     module := modName.toString
     kind := "def"
     isPropDef := retIsProp
+    isProjFn := isProj
     explicitParamCount := expCnt
     liveExplicitParams := liveExp
     isConstTrue := isTrue
@@ -607,6 +646,7 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
     isOpaque := false
     hasImplementedBy := hasImpl
     hasExtern := hasExt
+    structAudits := defStructAudits
     defConsts := di.value.getUsedConstants.map (·.toString)
     canonicalBody := canonicalExprString di.type ++ " := " ++ canonicalExprString di.value
   }
@@ -666,6 +706,7 @@ def isAuxName (n : Name) : Bool :=
   s.endsWith ".eq_def" ||
   s.endsWith ".ctorIdx" ||
   s.endsWith ".toCtorIdx" ||
+  s.endsWith ".congr_simp" ||
   hasSubstr s ".match_" ||
   hasSubstr s ".proof_"
 
@@ -697,9 +738,42 @@ def runIsolated (x : MetaM Bool) : MetaM Bool := do
     restoreState saved
     return false
 
+/-- True when a theorem's conclusion (after stripping outer `∀` binders) is a literal
+    syntactic self-identity: `True`, `e = e`, `e ↔ e`, or `HEq e e` (without unfolding).
+    Catches broken `@[simp]` lemmas like `ForIn.forIn m init f = ForIn.forIn m init f`
+    and blocks fake `evalFast x = evalFast x` boundary coverage. -/
+partial def isSelfIdentityGoal (e : Expr) : Bool :=
+  match e.consumeMData with
+  | .forallE _ _ b _ => isSelfIdentityGoal b
+  | x =>
+    let fn := x.getAppFn.consumeMData
+    let args := x.getAppArgs
+    match fn with
+    | .const n _ =>
+      if n == ``True then true
+      else if n == ``Eq && args.size == 3 then
+        args[1]!.consumeMData == args[2]!.consumeMData
+      else if n == ``Iff && args.size == 2 then
+        args[0]!.consumeMData == args[1]!.consumeMData
+      else if n == ``HEq && args.size == 4 then
+        args[1]!.consumeMData == args[3]!.consumeMData
+      else false
+    | _ => false
+
+/-- Fast syntactic filter: only invoke `omega` when the expanded theorem type mentions
+    arithmetic, ordering, or boolean atoms. Prevents burning millions of heartbeats in
+    pure separation-logic / algebraic libraries where `omega` cannot apply. -/
+def hasArithSignal (e : Expr) : Bool :=
+  e.getUsedConstants.any fun c =>
+    c == ``Nat || c == ``Int || c == ``Fin || c == ``BitVec ||
+    c == ``LE.le || c == ``LT.lt || c == ``GE.ge || c == ``GT.gt ||
+    c == ``HAdd.hAdd || c == ``HSub.hSub || c == ``HMul.hMul ||
+    c == ``HDiv.hDiv || c == ``HMod.hMod || c == ``Nat.lt || c == ``Nat.le ||
+    c == ``Int.lt || c == ``Int.le || c == ``Bool
+
 /-- Try to close a goal in MetaM using fast, sound, kernel-checked procedures:
-    `rfl`, `True.intro`, `contradiction`, `omega` (via `byContra?` for non-False goals), and `decide`. -/
-def tryCloseGoal (mvarId : MVarId) : MetaM Bool := do
+    `rfl`, `True.intro`, `contradiction`, `omega` (when `useOmega`), and closed `decide`. -/
+def tryCloseGoal (mvarId : MVarId) (useOmega : Bool := true) : MetaM Bool := do
   if (← try mvarId.refl; pure true catch _ => pure false) then return true
   if (← try
     let ty ← mvarId.getType
@@ -708,32 +782,33 @@ def tryCloseGoal (mvarId : MVarId) : MetaM Bool := do
       pure true
     else pure false
   catch _ => pure false) then return true
-  if (← try mvarId.contradiction; pure true catch _ => pure false) then return true
-  if (← try
-    mvarId.withContext do
-      let ty ← instantiateMVars (← mvarId.getType)
-      if ty.consumeMData == .const ``False [] then
-        let lctx ← getLCtx
-        let mut facts : List Expr := []
-        for decl in lctx do
-          if !decl.isImplementationDetail && (← isProp decl.type) then
-            facts := decl.toExpr :: facts
-        Elab.Tactic.Omega.omega facts mvarId
-        pure true
-      else
-        match ← mvarId.byContra? with
-        | none => pure true
-        | some g =>
-          let (_, g2) ← g.intro1
-          g2.withContext do
-            let lctx ← getLCtx
-            let mut facts : List Expr := []
-            for decl in lctx do
-              if !decl.isImplementationDetail && (← isProp decl.type) then
-                facts := decl.toExpr :: facts
-            Elab.Tactic.Omega.omega facts g2
-            pure true
-  catch _ => pure false) then return true
+  if (← try withTransparency .reducible mvarId.contradiction; pure true catch _ => pure false) then return true
+  if useOmega then
+    if (← try
+      mvarId.withContext do
+        let ty ← instantiateMVars (← mvarId.getType)
+        if ty.consumeMData == .const ``False [] then
+          let lctx ← getLCtx
+          let mut facts : List Expr := []
+          for decl in lctx do
+            if !decl.isImplementationDetail && (← isProp decl.type) then
+              facts := decl.toExpr :: facts
+          Elab.Tactic.Omega.omega facts mvarId
+          pure true
+        else
+          match ← mvarId.byContra? with
+          | none => pure true
+          | some g =>
+            let (_, g2) ← g.intro1
+            g2.withContext do
+              let lctx ← getLCtx
+              let mut facts : List Expr := []
+              for decl in lctx do
+                if !decl.isImplementationDetail && (← isProp decl.type) then
+                  facts := decl.toExpr :: facts
+              Elab.Tactic.Omega.omega facts g2
+              pure true
+    catch _ => pure false) then return true
   if (← try
     mvarId.withContext do
       let ty ← instantiateMVars (← mvarId.getType)
@@ -753,10 +828,9 @@ partial def isNegGoal (e : Expr) : Bool :=
     | .const n _ => n == ``False || n == ``Empty || n == ``PEmpty || n == ``Not
     | _ => false
 
-def checkSemanticVacuous (ty : Expr) (isTargetPropDef : Name → Bool) : MetaM Bool := do
-  let expandedTy ← try deltaExpand ty isTargetPropDef catch _ => pure ty
+def checkSemanticVacuous (expandedTy : Expr) (useOmega : Bool) : MetaM Bool := do
   runIsolated do
-    forallTelescopeReducing expandedTy fun fvars body => do
+    forallTelescope expandedTy fun fvars body => do
       if isNegGoal body then return false
       let mut hasPropPremise := false
       for fv in fvars do
@@ -765,16 +839,15 @@ def checkSemanticVacuous (ty : Expr) (isTargetPropDef : Name → Bool) : MetaM B
           hasPropPremise := true
       if !hasPropPremise then return false
       let mvar ← mkFreshExprSyntheticOpaqueMVar (.const ``False [])
-      if ← tryCloseGoal mvar.mvarId! then
+      if ← tryCloseGoal mvar.mvarId! useOmega then
         let prf ← mkLambdaFVars fvars (← instantiateMVars mvar)
         let _ ← check prf
         return true
       return false
 
-def checkSemanticTautology (ty : Expr) (isTargetPropDef : Name → Bool) : MetaM Bool := do
-  let expandedTy ← try deltaExpand ty isTargetPropDef catch _ => pure ty
+def checkSemanticTautology (expandedTy : Expr) (useOmega : Bool) : MetaM Bool := do
   runIsolated do
-    let goalInfo? ← forallTelescopeReducing expandedTy fun fvars body => do
+    let goalInfo? ← forallTelescope expandedTy fun fvars body => do
       let mut nonPropFvars : Array Expr := #[]
       let mut propFvarIds : Array FVarId := #[]
       for fv in fvars do
@@ -795,7 +868,7 @@ def checkSemanticTautology (ty : Expr) (isTargetPropDef : Name → Bool) : MetaM
     withLCtx {} {} do
       let mvar ← mkFreshExprSyntheticOpaqueMVar goalTy
       let (_, mvar2) ← mvar.mvarId!.introNP numIntros
-      if ← tryCloseGoal mvar2 then
+      if ← tryCloseGoal mvar2 useOmega then
         let prf ← instantiateMVars mvar
         let _ ← check prf
         return true
@@ -813,11 +886,10 @@ structure SemanticCutResult where
 /-- Check if dropping every telescope binder whose index is in `dropSet` still allows Lean's
     kernel to prove `False` (when `proveFalse = true`, for MUS vacuity core) or the theorem's
     conclusion (when `proveFalse = false`, for VC111 joint redundancy & minimal premise core). -/
-def checkSubsetProves (ty : Expr) (isTargetPropDef : Name → Bool)
+def checkSubsetProves (expandedTy : Expr) (useOmega : Bool)
     (dropSet : Std.HashSet Nat) (proveFalse : Bool) : MetaM Bool := do
-  let expandedTy ← try deltaExpand ty isTargetPropDef catch _ => pure ty
   runIsolated do
-    let goalInfo? ← forallTelescopeReducing expandedTy fun fvars body => do
+    let goalInfo? ← forallTelescope expandedTy fun fvars body => do
       let mut dropIds : Array FVarId := #[]
       for i in [:fvars.size] do
         if dropSet.contains i then
@@ -838,7 +910,7 @@ def checkSubsetProves (ty : Expr) (isTargetPropDef : Name → Bool)
     withLCtx {} {} do
       let mvar ← mkFreshExprSyntheticOpaqueMVar goalTy
       let (_, mvar2) ← mvar.mvarId!.introNP numIntros
-      if ← tryCloseGoal mvar2 then
+      if ← tryCloseGoal mvar2 useOmega then
         let prf ← instantiateMVars mvar
         let _ ← check prf
         return true
@@ -846,11 +918,8 @@ def checkSubsetProves (ty : Expr) (isTargetPropDef : Name → Bool)
 
 /-- Run semantic cut checks in isolated `CoreM` calls via `.toIO'` so per-theorem
     heartbeat limits are cleanly caught and never abort the main audit.
-    Computes:
-    - vacuous premises + minimal contradictory subset (`vacuousCore`, MUS)
-    - tautological goals
-    - leave-one-out redundant premises + VC111 joint minimal cut (`jointlyDroppable`,
-      `minimalPremiseCore`, `vc111Overlap`). -/
+    Expands non-recursive target definitions ONCE per theorem and gates `omega` on
+    arithmetic/order signals for 10x faster throughput on large algebraic libraries. -/
 def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name → Bool)
     (binders : Array BinderAudit) (alreadyUnused : Array String)
     : IO SemanticCutResult := do
@@ -866,12 +935,29 @@ def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name →
     match ← (m.run'.run ctx st).toIO' with
     | .ok (b, _) => pure b
     | .error _ => pure false
+  -- Expand target non-recursive defs ONCE per theorem (skip if none appear in `ty`)
+  let expandedTy : Expr ←
+    if ty.getUsedConstants.any isTargetPropDef then
+      let initHb ← IO.getNumHeartbeats
+      let ctx : Core.Context := {
+        fileName := "<expand>"
+        fileMap := default
+        maxHeartbeats := 2000 * 1000
+        initHeartbeats := initHb
+      }
+      let st : Core.State := { env := env }
+      match ← ((deltaExpand ty isTargetPropDef).run ctx st).toIO' with
+      | .ok (e, _) => pure e
+      | .error _ => pure ty
+    else
+      pure ty
+  let useOmega := hasArithSignal expandedTy
   let mut expPropPositions : Array (Nat × String) := #[]
   for i in [:binders.size] do
     let b := binders[i]!
     if b.isProp && b.isExplicit && !b.usedInType then
       expPropPositions := expPropPositions.push (i, b.name)
-  let vac ← runOne 20000 (checkSemanticVacuous ty isTargetPropDef)
+  let vac ← runOne 1000 (checkSemanticVacuous expandedTy useOmega)
   if vac then
     -- Extract a kernel-verified minimal contradictory core (MUS)
     let mut dropped : Std.HashSet Nat := {}
@@ -879,14 +965,14 @@ def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name →
     if expPropPositions.size <= 8 then
       for (pos, bname) in expPropPositions do
         let cand := dropped.insert pos
-        if ← runOne 8000 (checkSubsetProves ty isTargetPropDef cand true) then
+        if ← runOne 800 (checkSubsetProves expandedTy useOmega cand true) then
           dropped := cand
         else
           vacCore := vacCore.push bname
     else
       vacCore := expPropPositions.map (·.2)
     return { vacuousPremises := true, vacuousCore := vacCore }
-  let taut ← runOne 20000 (checkSemanticTautology ty isTargetPropDef)
+  let taut ← runOne 1000 (checkSemanticTautology expandedTy useOmega)
   if taut then
     return { tautologyGoal := true }
   -- Step 1: leave-one-out check on live explicit Prop hypotheses (2..6 premises)
@@ -898,7 +984,7 @@ def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name →
   if expPropPositions.size >= 2 && expPropPositions.size <= 6 then
     for (pos, bname) in liveExpProps do
       let oneDrop := ({} : Std.HashSet Nat).insert pos
-      if ← runOne 12000 (checkSubsetProves ty isTargetPropDef oneDrop false) then
+      if ← runOne 600 (checkSubsetProves expandedTy useOmega oneDrop false) then
         redPairs := redPairs.push (pos, bname)
   if redPairs.isEmpty then
     return {}
@@ -912,7 +998,7 @@ def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name →
   else
     for (pos, bname) in redPairs do
       let cand := droppedSet.insert pos
-      if ← runOne 12000 (checkSubsetProves ty isTargetPropDef cand false) then
+      if ← runOne 600 (checkSubsetProves expandedTy useOmega cand false) then
         droppedSet := cand
         jointDrop := jointDrop.push bname
   let mut minCore : Array String := #[]
@@ -946,9 +1032,17 @@ unsafe def main (args : List String) : IO Unit := do
   for idx in [:env.header.moduleNames.size] do
     modMap := modMap.insert idx env.header.moduleNames[idx]!
 
-  -- Precompute non-recursive target-module definitions & target-module theorems
-  let (targetNonRecDefs, targetThms) : Std.HashSet Name × Std.HashSet Name := Id.run do
+  -- Precompute target non-rec defs (for struct forwarding), small Prop predicate defs
+  -- (for fast semantic delta-unfolding without blowing up large DSLs), and target theorems.
+  let (targetNonRecDefs, targetSmallPropDefs, targetThms)
+      : Std.HashSet Name × Std.HashSet Name × Std.HashSet Name := Id.run do
+    let rec returnsProp : Expr → Bool
+      | .forallE _ _ b _ => returnsProp b
+      | .mdata _ b => returnsProp b
+      | .sort .zero => true
+      | _ => false
     let mut defsSet : Std.HashSet Name := {}
+    let mut smallPropSet : Std.HashSet Name := {}
     let mut thmsSet : Std.HashSet Name := {}
     for (name, cinfo) in env.constants.map₁.toList do
       if isAuxName name then continue
@@ -961,14 +1055,19 @@ unsafe def main (args : List String) : IO Unit := do
             | .defnInfo di =>
               if !di.value.getUsedConstants.contains name then
                 defsSet := defsSet.insert name
+                if returnsProp di.type then
+                  let (dagN, _, _) := measureExpr di.value
+                  if dagN <= 64 then
+                    smallPropSet := smallPropSet.insert name
             | .thmInfo _ =>
               thmsSet := thmsSet.insert name
             | _ => pure ()
         | none => pure ()
       | none => pure ()
-    return (defsSet, thmsSet)
-  let isTargetNonRecDef (n : Name) : Bool := targetNonRecDefs.contains n
+    return (defsSet, smallPropSet, thmsSet)
+  let isTargetSmallPropDef (n : Name) : Bool := targetSmallPropDefs.contains n
   let isTargetThm (n : Name) : Bool := targetThms.contains n
+  let isTargetThmOrDef (n : Name) : Bool := targetThms.contains n || targetNonRecDefs.contains n
 
   let ctx : Core.Context := { fileName := "<audit>", fileMap := default, maxHeartbeats := 0 }
   let state : Core.State := { env := env }
@@ -982,14 +1081,14 @@ unsafe def main (args : List String) : IO Unit := do
       match cinfo with
       | .thmInfo ti =>
         let (dagN, treeN, hot) := measureExpr ti.value
-        let (binders, structAudits) ← (auditBinders name isTargetThm ti.type ti.value).run'
+        let (binders, structAudits) ← (auditBinders name isTargetThm isTargetThmOrDef ti.type ti.value).run'
         let unusedProps := binders.filterMap fun b =>
           if b.isProp && !b.usedInType && !b.usedInProof then some b.name else none
         let deadBindingProps := binders.filterMap fun b =>
           if b.isProp && !b.usedInType && !b.usedInProof && b.usedInProofRaw then some b.name else none
         let semRes ←
           if runSemantic && binders.any (fun b => b.isProp && b.isExplicit) then
-            runSemanticCutIO env ti.type isTargetNonRecDef binders unusedProps
+            runSemanticCutIO env ti.type isTargetSmallPropDef binders unusedProps
           else
             pure ({} : SemanticCutResult)
         let pConsts := ti.value.getUsedConstants
@@ -1013,6 +1112,7 @@ unsafe def main (args : List String) : IO Unit := do
           module := modName.toString
           kind := "thm"
           isInstance := isInst
+          isSelfIdentityGoal := isSelfIdentityGoal ti.type
           dagNodes := dagN
           treeNodes := treeN
           hotSubterm := hot
@@ -1042,7 +1142,7 @@ unsafe def main (args : List String) : IO Unit := do
         IO.println (toJson recObj).compress
       | .defnInfo di =>
         -- Export target-module definitions so Level 1 & Boundary Cut can audit specs and call graph
-        let defObj ← (auditDef name modName di env).run'
+        let defObj ← (auditDef name modName di env isTargetThmOrDef).run'
         IO.println (toJson defObj).compress
       | .opaqueInfo oi =>
         let hasImpl := (Compiler.getImplementedBy? env name).isSome && !isCompilerCtorIdx env name
@@ -1052,6 +1152,7 @@ unsafe def main (args : List String) : IO Unit := do
           module := modName.toString
           kind := "opaque"
           isPropDef := false
+          isProjFn := false
           explicitParamCount := 0
           liveExplicitParams := 0
           isConstTrue := false
@@ -1061,6 +1162,7 @@ unsafe def main (args : List String) : IO Unit := do
           isOpaque := true
           hasImplementedBy := hasImpl
           hasExtern := hasExt
+          structAudits := #[]
           defConsts := oi.value.getUsedConstants.map (·.toString)
           canonicalBody := canonicalExprString oi.type ++ " := <opaque>"
         }
@@ -1072,6 +1174,7 @@ unsafe def main (args : List String) : IO Unit := do
           module := modName.toString
           kind := "axiom"
           isInstance := false
+          isSelfIdentityGoal := false
           dagNodes := 1
           treeNodes := 1
           hotSubterm := none

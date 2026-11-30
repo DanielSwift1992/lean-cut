@@ -43,9 +43,9 @@ theorem overlap (n : Nat) (h1 : n > 10) (h2 : n > 10) : n > 5 := by
 | Scope | Severity | What it checks |
 |---|---|---|
 | **Trust boundary** | `FAIL` | Transitive `sorryAx` (including `private` helpers), custom axioms, `native_decide` / `bv_decide` / `trustCompiler` (configurable via `--allow-bv-decide` / `--allow-native-decide`), transitive `unsafe`, project-local `@[implemented_by]` (excluding compiler-generated `*.ctorIdx`) and `@[extern]` |
-| **Spec & joint semantic cut** | `FAIL` | Constant-body / collapsed `True` or `False` project `def`s; kernel-verified vacuous premises with minimal contradictory core (MUS); tautological goals (`Q` without `Prop` premises); joint premise redundancy with minimal sufficient core and overlapping-premise detection; vacuous `False.elim` |
-| **Direct & transitive dead premises** | `FAIL` / `WARN` | Explicit `Prop` hypotheses silenced via `_h`, `intro _`, `have _ := h`, dead `have` chains, `simp_all`/`omega`, or multi-hop forwarding into dead helper slots (`FAIL`); unused theorem `Prop` typeclasses (`WARN`, fixable via `lean-cut weaken`; `instance` search guards reported separately); direct and transitive unused structure fields (`WARN`) |
-| **Execution boundary & PR diff** | `FAIL` / `WARN` | `lean-cut boundary`: reachable `unsafe`/`@[implemented_by]`/`@[extern]`/`partial` escapes (`FAIL`), uncovered execution premises, and disconnected specs; `lean-cut diff`: α-invariant `STATEMENT-CHANGED`, `SPEC-DEF-CHANGED`, `THEOREM-REMOVED`, new regressions, and `tree / DAG` blowup hotspots |
+| **Spec & joint semantic cut** | `FAIL` / `WARN` | Constant-body / collapsed `True` or `False` project `def`s; kernel-verified vacuous premises with minimal contradictory core (MUS); tautological goals (`Q` without `Prop` premises); joint premise redundancy with minimal sufficient core and overlapping-premise detection; vacuous `False.elim`; syntactic self-identity goals (`e = e`, `e ↔ e`, `True`) |
+| **Direct & transitive dead premises** | `FAIL` / `WARN` | Explicit `Prop` hypotheses silenced via `_h`, `intro _`, `have _ := h`, dead `have` chains, `simp_all`/`omega`, or multi-hop forwarding into dead helper slots (`FAIL`); unused theorem `Prop` typeclasses (`WARN`, fixable via `lean-cut weaken` with full cascade preview; `instance` search guards reported separately); direct and transitive unused structure fields across theorems and `def`s (`WARN`) |
+| **Execution boundary & PR diff** | `FAIL` / `WARN` | `lean-cut boundary`: reachable `unsafe`/`@[implemented_by]`/`@[extern]`/`partial` escapes (`FAIL`), uncovered execution premises (excluding compiler-generated field getters), and disconnected specs (excluding trivial `e = e` theorems); `lean-cut diff`: α-invariant `STATEMENT-CHANGED`, `SPEC-DEF-CHANGED`, `THEOREM-REMOVED`, boundary regressions, and `tree / DAG` blowup hotspots |
 
 ## Quick start
 
@@ -109,7 +109,7 @@ Writes `lean-cut-certificate.json` and publishes the Markdown report to `GITHUB_
 Tested on Lean `v4.35.0` and `v4.36.0` across 45,000+ compiled theorems:
 
 - **Batteries (`v4.36.0`, 1,974 theorems):** 0 unused explicit `Prop` hypotheses and 0 unused `Prop` typeclass binders flagged.
-- **Iris (`v4.36.0`, 7,980 theorems):** 0 false `TRUST-LEAK`s (compiler `*.ctorIdx` filtered), 0 false transitive dead-premise flags, clean separation of theorem typeclasses vs `instance` search guards.
+- **Iris (`v4.36.0`, 7,980 theorems):** full kernel + semantic + transitive audit completes in **~34 seconds** with 0 false `TRUST-LEAK`s, 0 false vacuity/redundancy flags, and clean separation of theorem typeclasses vs `instance` search guards.
 - **Unit test suite (`tests/`):** 4 test suites covering adversarial linter bypasses, spec collapse, vacuous MUS cores, joint vs overlapping premise redundancy, multi-hop transitive Prop and struct-field liveness, `instance` guard protection, PR spec-drift diffing, and split vs connected execution boundaries.
 - **Throughput:** full kernel, semantic, and fingerprint audit on 1,612 theorems and 2,037 definitions runs in ~9 seconds.
 

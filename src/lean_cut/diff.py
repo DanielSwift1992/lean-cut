@@ -60,6 +60,7 @@ def compare_certificates(
         ("NEW-TAUTOLOGY", _names_from_list(b1.get("semantic_tautology")), _names_from_list(h1.get("semantic_tautology"))),
         ("NEW-REDUNDANT-PROP", _names_from_list(b1.get("semantic_redundant")), _names_from_list(h1.get("semantic_redundant"))),
         ("NEW-UNUSED-PROP", _names_from_list(b2.get("unused_explicit_prop")), _names_from_list(h2.get("unused_explicit_prop"))),
+        ("NEW-TRANSITIVE-UNUSED-PROP", _names_from_list(b2.get("transitive_unused_explicit_prop")), _names_from_list(h2.get("transitive_unused_explicit_prop"))),
     ]
     if not allow_bv_decide:
         fail_sets.append(
@@ -74,18 +75,45 @@ def compare_certificates(
     for tag, bs, hs in [
         ("FIXED-SORRY", _names_from_list(b1.get("sorry")), _names_from_list(h1.get("sorry"))),
         ("FIXED-UNUSED-PROP", _names_from_list(b2.get("unused_explicit_prop")), _names_from_list(h2.get("unused_explicit_prop"))),
+        ("FIXED-TRANSITIVE-UNUSED-PROP", _names_from_list(b2.get("transitive_unused_explicit_prop")), _names_from_list(h2.get("transitive_unused_explicit_prop"))),
         ("FIXED-TYPECLASS", _names_from_list(b2.get("unused_implicit_prop")), _names_from_list(h2.get("unused_implicit_prop"))),
+        ("FIXED-TRANSITIVE-TYPECLASS", _names_from_list(b2.get("transitive_unused_implicit_prop")), _names_from_list(h2.get("transitive_unused_implicit_prop"))),
     ]:
         for t in sorted(bs - hs):
             improvements.append((tag, display_name(t)))
 
-    # New Level 2 warnings
+    # New Level 1/2 warnings
     for tag, bs, hs in [
+        ("NEW-SELF-IDENTITY", _names_from_list(b1.get("self_identity_goals")), _names_from_list(h1.get("self_identity_goals"))),
         ("NEW-UNUSED-TYPECLASS", _names_from_list(b2.get("unused_implicit_prop")), _names_from_list(h2.get("unused_implicit_prop"))),
+        ("NEW-TRANSITIVE-TYPECLASS", _names_from_list(b2.get("transitive_unused_implicit_prop")), _names_from_list(h2.get("transitive_unused_implicit_prop"))),
         ("NEW-UNUSED-STRUCT-FIELD", _names_from_list(b2.get("unused_struct_fields")), _names_from_list(h2.get("unused_struct_fields"))),
     ]:
         for t in sorted(hs - bs):
             warnings.append((tag, display_name(t)))
+
+    # Execution-to-proof boundary regressions (when both certificates include `boundary`)
+    bb = base.get("boundary")
+    hb = head.get("boundary")
+    if isinstance(bb, dict) and isinstance(hb, dict):
+        b_esc = {x["def"] for x in bb.get("trust_escapes", [])}
+        h_esc = {x["def"] for x in hb.get("trust_escapes", [])}
+        for dname in sorted(h_esc - b_esc):
+            regressions.append(("NEW-EXEC-TRUST-ESCAPE", display_name(dname)))
+        for dname in sorted(b_esc - h_esc):
+            improvements.append(("FIXED-EXEC-TRUST-ESCAPE", display_name(dname)))
+
+        b_disc = {x["theorem"] for x in bb.get("disconnected_specs", [])}
+        h_disc = {x["theorem"] for x in hb.get("disconnected_specs", [])}
+        for tname in sorted(h_disc - b_disc):
+            warnings.append(("NEW-DISCONNECTED-SPEC", display_name(tname)))
+        for tname in sorted(b_disc - h_disc):
+            improvements.append(("FIXED-DISCONNECTED-SPEC", display_name(tname)))
+
+        b_cov = bb.get("counts", {}).get("coverage_pct", 0.0)
+        h_cov = hb.get("counts", {}).get("coverage_pct", 0.0)
+        if h_cov + 0.1 < b_cov:
+            warnings.append(("BOUNDARY-COVERAGE-DROP", f"{b_cov:.1f}% -> {h_cov:.1f}%"))
 
     # 2. Statement tampering, spec-def drift, removed theorems, and blowup regressions
     removed_thms = sorted(set(b_thms.keys()) - set(h_thms.keys()))

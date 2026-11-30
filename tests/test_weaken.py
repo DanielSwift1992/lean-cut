@@ -56,7 +56,7 @@ class TestWeakenFixpoint(unittest.TestCase):
             libdir = subprocess.check_output(["lean", "--print-libdir"], text=True).strip()
             lean_path = f"{td_path}:{libdir}"
 
-            # 1. Dry run reports wave 1 candidate without editing file
+            # 1. Dry run reports wave 1 candidate AND predicts the 2 transitive cascade candidates
             dry = run_weaken(
                 exporter=exporter_path(),
                 project_dir=td_path,
@@ -66,6 +66,7 @@ class TestWeakenFixpoint(unittest.TestCase):
                 lean_path=lean_path,
             )
             self.assertEqual(dry["candidates"], 1)
+            self.assertEqual(dry["transitive_candidates"], 2)
             self.assertEqual(mod_file.read_text(encoding="utf-8"), CHAIN_LEAN)
 
             # 2. Apply mode weakens all 3 transitive lemmas across 3 waves to exact fixpoint

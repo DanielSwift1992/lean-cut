@@ -205,4 +205,14 @@ theorem clean_transitive_struct_uses_all (ctx : AuthCtx)
     ctxSummary ctx = true :=
   clean_uses_all_struct_fields ctx hu ha ht
 
+-- [SELF-IDENTITY CONTROL] Broken `e = e` theorem (like Std.HashSet.forIn_eq_forIn)
+theorem cheat_self_identity (x : Nat) : x + 1 = x + 1 := rfl
+
+-- [DEF-STRUCT TRANSITIVE CONTROL] `ctx` passed to a target `def` that only reads `userId`
+def checkUserOnly (ctx : AuthCtx) : Bool := ctx.userId > 0
+
+theorem cheat_struct_through_def (ctx : AuthCtx) :
+    (checkUserOnly ctx = true) → (checkUserOnly ctx = true) :=
+  fun h => Eq.trans (Eq.refl (checkUserOnly ctx)) h
+
 end Controls
