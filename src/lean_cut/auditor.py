@@ -28,7 +28,11 @@ COMPILER_AXIOMS = {"Lean.ofReduceBool", "Lean.trustCompiler"}
 
 
 def is_compiler_axiom(ax: str) -> bool:
-    return ax in COMPILER_AXIOMS or "._native.native_decide." in ax
+    return (
+        ax in COMPILER_AXIOMS
+        or "._native.native_decide." in ax
+        or "._native.bv_decide." in ax
+    )
 
 
 def is_compiler_aux(name: str) -> bool:

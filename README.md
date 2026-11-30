@@ -101,19 +101,22 @@ Publishes the Markdown summary directly to `GITHUB_STEP_SUMMARY` and writes `lea
 
 ## Measured on real codebases
 
-Tested on Lean `v4.35.0` and `v4.36.0` across 3,525+ compiled theorems:
+Tested on Lean `v4.35.0` and `v4.36.0` across 4,000+ compiled theorems:
 
 | Codebase | Theorems | Unused explicit `Prop` | Unused `Prop` typeclasses | Unused struct fields | Spec / Trust leaks | `tree / DAG` |
 |---|---:|---:|---:|---:|---|---:|
 | Adversarial AI suite (`tests/controls.lean`) | 18 (12 cheats, 3 clean) | **5 / 5** (0 on clean) | 0 | **1** (`AuthCtx`) | **7 / 7** | 3.4× |
+| Amazon AWS / Lean FRO `LNSym` (Armv8) | 486 | **9** (5 silenced by `simp_all` / `bv_omega`) | 0 | **1** (`ArmState`) | 68 `bv_decide`, 32 `@[implemented_by]` | **3,271×** (peak >23,660×) |
 | Amazon AWS Cedar (`Authorization`, `PolicySlice`, `Validation`, `Data`) | 1,100 | **1** (`validate_with_level_no_dne_response`) | **30** (`29× StrictLT`, `1× LawfulBEq`) | — | 0 | 16.6× (peak 41.5×) |
 | Lean 4.36 Batteries (`Data.List`) | 493 | **0 / 493** | 0 | — | 0 | 27.6× (peak 393.6×) |
 | Lean 4.36 Stdlib (`List.Lemmas`, `HashMap.Lemmas`) | 311 | **0 / 311** | 1 | — | 0 | 5.3× (peak 20.7×) |
+| UC Berkeley `Verina` (proved non-Mathlib tasks) | 25 | **0 / 25** | 0 | 0 | 0 | peak 71.5× |
 | VI `Proofs/U5` (84 modules) | 1,612 | **2** (`U9.promise_checked`, `U9.promise_counterexample`) | 0 | **5** (`Request`, `Codec`, `Judgment`) | 0 | 29.1× (peak 162.9×) |
 
-- **Zero false positives on Lean's core libraries:** 0 unused explicit `Prop` flags across 804 theorems in Stdlib and Batteries.
+- **Zero false positives on Lean's core libraries:** 0 unused explicit `Prop` flags across 804 theorems in Stdlib and Batteries (and 0 across 25 proved UC Berkeley Verina tasks).
+- **`simp_all` / `bv_omega` silently blind Lean's linter in AWS `LNSym`:** `entire_memory_subset_legal_regions_eq_addr` never uses `h1 : mem_subset ...`, `DPSFP.pc_of_exec_advanced_simd_three_same` never uses `h_no_err : read_err s' = None`, and `lt_or_gt_of_mem_separate_of_mem_legal_of_mem_legal` never uses `hb : mem_legal b1 b2` — all missed by `lake build` and `linter.unusedVariables` because `simp_all` touches every local hypothesis syntactically.
 - **Concrete weakening wins in AWS Cedar:** 30 theorems carry unused `[StrictLT]` or `[LawfulBEq]` assumptions — including `List.sortedBy_implies_canonicalize_eq`, a bottleneck lemma supporting 69 downstream theorems.
-- **Pinpointed blowup hotspots:** `List.interleave_ofFn_ofFn_odd` in Batteries expands 393.6× (2,146 DAG → 844,707 tree nodes); `Record.Extended.agreement_inverse` in `Proofs/U5` expands 162.9× (3.08M tree nodes, driven by a shared `congrFun'` subterm of size 9,713 with 8 parents).
+- **Pinpointed blowup hotspots:** `popcount32_sym_meets_spec` in `LNSym` hits >1B unfolded tree nodes (>23,660× from 42,265 DAG nodes); `List.interleave_ofFn_ofFn_odd` in Batteries expands 393.6× (2,146 DAG → 844,707 tree nodes).
 
 ## Honest limits
 

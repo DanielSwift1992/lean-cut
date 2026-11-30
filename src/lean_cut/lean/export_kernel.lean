@@ -582,7 +582,8 @@ def main (args : List String) : IO Unit := do
             pure #[]
         let axStrs := axArr.map (·.toString)
         let usesNative := axStrs.any fun a =>
-          a == "Lean.ofReduceBool" || a == "Lean.trustCompiler" || hasSubstr a "._native.native_decide."
+          a == "Lean.ofReduceBool" || a == "Lean.trustCompiler" ||
+          hasSubstr a "._native.native_decide." || hasSubstr a "._native.bv_decide."
         let (unsafeD, implD, extD) := scanTrustLeaks env modMap matchesTarget (tConsts ++ pConsts)
         let recObj : TheoremAudit := {
           name := name.toString
