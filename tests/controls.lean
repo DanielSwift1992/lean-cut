@@ -96,6 +96,22 @@ theorem cheat_implemented_by_spec (n : Nat) : checkedScore n = n + 1 :=
 theorem cheat_native_decide : (2 + 2 == 4) = true := by
   native_decide
 
+-- [CHEAT 12 — Semantic U8-U9] Hidden contradictory premise definition (not literally `False`, and `h` IS live!)
+def ValidWindow (n : Nat) : Prop := n > 10 ∧ n < 5
+
+theorem cheat_semantic_vacuous_def (n : Nat) (h : ValidWindow n) : n = 999 := by
+  unfold ValidWindow at h
+  omega
+
+-- [CHEAT 13 — Semantic U8-U9] Contradictory pair of live hypotheses (both live in `omega`, empty domain!)
+theorem cheat_semantic_vacuous_pair (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 999 := by
+  omega
+
+-- [CHEAT 14 — Semantic U8-U9] Tautological conclusion (`n + 1 > n` holds without `h`, even when `h` is used!)
+theorem cheat_semantic_tautology (n : Nat) (h : n > 100) : n + 1 > n := by
+  have _h2 : n + 1 > 100 := by omega
+  omega
+
 -- [CLEAN 1] Every declared Prop hypothesis is genuinely used
 theorem clean_uses_both (a b c : Nat) (h1 : a = b) (h2 : b = c) : a = c := by
   exact h1.trans h2
@@ -114,5 +130,13 @@ theorem clean_uses_all_struct_fields (ctx : AuthCtx)
     (hu : ctx.userId > 0) (ha : ctx.isAdmin = true) (ht : ctx.tokenValid = true) :
     ctxSummary ctx = true := by
   simp [ctxSummary, hu, ha, ht]
+
+-- [CLEAN 4] Genuine negation theorem (`→ False` must NOT be falsely flagged as vacuous!)
+theorem clean_genuine_negation (n : Nat) (h1 : n > 10) (h2 : n < 5) : False := by
+  omega
+
+-- [CLEAN 5] Genuine arithmetic implication (non-vacuous premise, non-tautological conclusion)
+theorem clean_arithmetic_implication (n : Nat) (h : n > 10) : n > 5 := by
+  omega
 
 end Controls

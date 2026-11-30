@@ -2,8 +2,10 @@
 """CLI entrypoint for lean-cut.
 
 Subcommands:
-  lean-cut run [--project DIR] [--no-lake] [--label NAME] [--cert PATH] [--markdown PATH] [--save-jsonl PATH] [--strict] MODULE [MODULE ...]
-  lean-cut audit JSONL [LABEL] [--cert PATH] [--markdown PATH] [--strict]
+  lean-cut run [--project DIR] [--no-lake] [--no-semantic] [--allow-bv-decide] [--allow-native-decide]
+               [--label NAME] [--cert PATH] [--markdown PATH] [--save-jsonl PATH] [--strict] MODULE [MODULE ...]
+  lean-cut audit JSONL [LABEL] [--cert PATH] [--markdown PATH] [--allow-bv-decide] [--allow-native-decide] [--strict]
+  lean-cut weaken [--project DIR] [--apply] [--max-waves N] [--no-lake] MODULE [MODULE ...]
 """
 import argparse
 import json
@@ -19,6 +21,7 @@ from lean_cut.auditor import (
     build_markdown_report,
     print_text_report,
 )
+from lean_cut.weaken import run_weaken
 
 
 def exporter_path() -> Path:
@@ -38,10 +41,11 @@ def run_export_and_audit(args: argparse.Namespace) -> int:
     has_lakefile = (project_dir / "lakefile.lean").exists() or (project_dir / "lakefile.toml").exists()
     use_lake = (not args.no_lake) and has_lakefile
 
+    extra_exp_args = ["--no-semantic"] if args.no_semantic else []
     cmd = (
-        ["lake", "env", "lean", "--run", str(exp), *args.modules]
+        ["lake", "env", "lean", "--run", str(exp), *extra_exp_args, *args.modules]
         if use_lake
-        else ["lean", "--run", str(exp), *args.modules]
+        else ["lean", "--run", str(exp), *extra_exp_args, *args.modules]
     )
 
     env = os.environ.copy()
@@ -72,7 +76,6 @@ def run_export_and_audit(args: argparse.Namespace) -> int:
             print(f"error: Lean kernel export failed (exit {proc.returncode}):", file=sys.stderr)
             if proc.stderr:
                 print(proc.stderr, file=sys.stderr)
-            # Also surface first few lines of stdout in case Lean printed diagnostics there
             with open(jsonl_path, encoding="utf-8") as f:
                 head = "".join(f.readlines()[:20])
             if head and not head.lstrip().startswith("{"):
@@ -87,6 +90,8 @@ def run_export_and_audit(args: argparse.Namespace) -> int:
             md_path=args.markdown,
             strict=args.strict,
             include_aux=args.include_aux,
+            allow_bv_decide=args.allow_bv_decide,
+            allow_native_decide=args.allow_native_decide,
             quiet=args.quiet,
         )
     finally:
@@ -101,9 +106,17 @@ def emit_report(
     md_path: str | None,
     strict: bool,
     include_aux: bool,
+    allow_bv_decide: bool = False,
+    allow_native_decide: bool = False,
     quiet: bool = False,
 ) -> int:
-    res = analyze(jsonl_path, label, include_aux=include_aux)
+    res = analyze(
+        jsonl_path,
+        label,
+        include_aux=include_aux,
+        allow_bv_decide=allow_bv_decide,
+        allow_native_decide=allow_native_decide,
+    )
     if not quiet:
         print_text_report(res)
 
@@ -131,7 +144,7 @@ def emit_report(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lean-cut",
-        description="Kernel-level proof integrity auditor and CI gate for Lean 4.",
+        description="Kernel-level proof integrity auditor, semantic cut checker, and auto-weakener for Lean 4.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -143,6 +156,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--project", default=".", help="Path to compiled Lean 4 project (default: .)")
     p_run.add_argument("--no-lake", action="store_true", help="Invoke `lean` directly instead of `lake env lean`")
     p_run.add_argument("--lean-path", default=None, help="Optional LEAN_PATH override when using --no-lake")
+    p_run.add_argument("--no-semantic", action="store_true", help="Skip MetaM semantic vacuity & tautology checks")
+    p_run.add_argument("--allow-bv-decide", action="store_true", help="Treat bv_decide native axioms as WARN instead of FAIL")
+    p_run.add_argument("--allow-native-decide", action="store_true", help="Treat native_decide axioms as WARN instead of FAIL")
     p_run.add_argument("--label", default=None, help="Display label for the report and certificate")
     p_run.add_argument("--cert", default=None, help="Write deterministic Cut Certificate JSON to path")
     p_run.add_argument("--markdown", default=None, help="Write GitHub-ready Markdown summary to path")
@@ -159,9 +175,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("label", nargs="?", default="Lean Project", help="Display label")
     p_aud.add_argument("--cert", default=None, help="Write deterministic Cut Certificate JSON to path")
     p_aud.add_argument("--markdown", default=None, help="Write GitHub-ready Markdown summary to path")
+    p_aud.add_argument("--allow-bv-decide", action="store_true", help="Treat bv_decide native axioms as WARN instead of FAIL")
+    p_aud.add_argument("--allow-native-decide", action="store_true", help="Treat native_decide axioms as WARN instead of FAIL")
     p_aud.add_argument("--strict", action="store_true", help="Exit with code 1 when verdict is FAIL")
     p_aud.add_argument("--include-aux", action="store_true", help="Include compiler-generated aux lemmas")
     p_aud.add_argument("--quiet", action="store_true", help="Suppress stdout text report")
+
+    p_wk = sub.add_parser(
+        "weaken",
+        help="Iteratively remove unused Prop typeclass hypotheses until fixpoint (dry-run by default).",
+    )
+    p_wk.add_argument("modules", nargs="+", help="Root Lean module names to weaken")
+    p_wk.add_argument("--project", default=".", help="Path to compiled Lean 4 project (default: .)")
+    p_wk.add_argument("--apply", action="store_true", help="Apply edits in-place and rebuild each wave (with auto-rollback on error)")
+    p_wk.add_argument("--max-waves", type=int, default=10, help="Maximum transitive fixpoint waves (default: 10)")
+    p_wk.add_argument("--no-lake", action="store_true", help="Invoke `lean` directly instead of `lake`")
+    p_wk.add_argument("--lean-path", default=None, help="Optional LEAN_PATH override when using --no-lake")
 
     return parser
 
@@ -171,6 +200,18 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command == "run":
         code = run_export_and_audit(args)
+    elif args.command == "weaken":
+        project_dir = Path(args.project).resolve()
+        res = run_weaken(
+            exporter=exporter_path(),
+            project_dir=project_dir,
+            modules=args.modules,
+            apply=args.apply,
+            max_waves=args.max_waves,
+            no_lake=args.no_lake,
+            lean_path=args.lean_path,
+        )
+        code = 0 if (not args.apply or res.get("fixed_point")) else 1
     else:
         code = emit_report(
             jsonl_path=args.jsonl_path,
@@ -179,6 +220,8 @@ def main(argv: list[str] | None = None) -> None:
             md_path=args.markdown,
             strict=args.strict,
             include_aux=args.include_aux,
+            allow_bv_decide=args.allow_bv_decide,
+            allow_native_decide=args.allow_native_decide,
             quiet=args.quiet,
         )
     sys.exit(code)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lean-cut"
-version = "0.1.0"
-description = "Kernel-level proof integrity auditor and CI gate for Lean 4"
+version = "0.2.0"
+description = "Kernel-level proof integrity auditor, semantic vacuity checker, and auto-weakener for Lean 4"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"

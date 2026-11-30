@@ -93,6 +93,20 @@ class TestAdversarialControls(unittest.TestCase):
             )
             self.assertEqual([x["theorem"] for x in l1["vacuous_false_elim"]], ["Controls.cheat_vacuous_bypass"])
 
+            # Semantic U8-U9 cut assertions (kernel-verified vacuity & tautology)
+            self.assertEqual(
+                set(l1["semantic_vacuous"]),
+                {
+                    "Controls.cheat_vacuous_bypass",
+                    "Controls.cheat_vacuous_false_spec",
+                    "Controls.cheat_semantic_vacuous_def",
+                    "Controls.cheat_semantic_vacuous_pair",
+                },
+            )
+            self.assertIn("Controls.cheat_semantic_tautology", set(l1["semantic_tautology"]))
+            self.assertNotIn("Controls.clean_genuine_negation", set(l1["semantic_vacuous"]))
+            self.assertNotIn("Controls.clean_arithmetic_implication", set(l1["semantic_tautology"]))
+
             # Level 2 assertions (explicit Prop + dead-binding + struct fields)
             unused_exp = {x["theorem"]: x for x in l2["unused_explicit_prop"]}
             for name in [
@@ -121,6 +135,8 @@ class TestAdversarialControls(unittest.TestCase):
                 | set(l1["native_decide"])
                 | {x["theorem"] for x in l1["trust_leaks"]}
                 | degen_thms
+                | set(l1["semantic_vacuous"])
+                | set(l1["semantic_tautology"])
                 | set(unused_exp.keys())
                 | set(struct_hits.keys())
             )
@@ -128,6 +144,8 @@ class TestAdversarialControls(unittest.TestCase):
                 "Controls.clean_uses_both",
                 "Controls.clean_add_zero",
                 "Controls.clean_uses_all_struct_fields",
+                "Controls.clean_genuine_negation",
+                "Controls.clean_arithmetic_implication",
             ]:
                 self.assertNotIn(clean, flagged, f"False positive on clean control: {clean}")
 

@@ -59,6 +59,8 @@ structure TheoremAudit where
   usesDecide : Bool
   usesNativeDecide : Bool
   isTrivialBody : Bool
+  vacuousPremises : Bool
+  tautologyGoal : Bool
   unsafeDeps : Array String
   implementedByDeps : Array String
   externDeps : Array String
@@ -537,14 +539,153 @@ partial def isTrivialExpr (e : Expr) : Bool :=
     n == ``Eq.refl || n == ``rfl || n == ``True.intro || n == ``HEq.refl || n == ``Iff.rfl
   | _ => false
 
-def main (args : List String) : IO Unit := do
-  if args.isEmpty then
-    IO.eprintln "Usage: lake env lean --run export_kernel.lean <Module1> [Module2 ...]"
+/-- Run a `MetaM Bool` check with clean state rollback. -/
+def runIsolated (x : MetaM Bool) : MetaM Bool := do
+  let saved ← saveState
+  try
+    let res ← x
+    restoreState saved
+    return res
+  catch _ =>
+    restoreState saved
+    return false
+
+/-- Try to close a goal in MetaM using fast, sound, kernel-checked procedures:
+    `rfl`, `True.intro`, `contradiction`, `omega` (via `byContra?` for non-False goals), and `decide`. -/
+def tryCloseGoal (mvarId : MVarId) : MetaM Bool := do
+  if (← try mvarId.refl; pure true catch _ => pure false) then return true
+  if (← try
+    let ty ← mvarId.getType
+    if ty.consumeMData == .const ``True [] then
+      mvarId.assign (.const ``True.intro [])
+      pure true
+    else pure false
+  catch _ => pure false) then return true
+  if (← try mvarId.contradiction; pure true catch _ => pure false) then return true
+  if (← try
+    mvarId.withContext do
+      let ty ← instantiateMVars (← mvarId.getType)
+      if ty.consumeMData == .const ``False [] then
+        let lctx ← getLCtx
+        let mut facts : List Expr := []
+        for decl in lctx do
+          if !decl.isImplementationDetail && (← isProp decl.type) then
+            facts := decl.toExpr :: facts
+        Elab.Tactic.Omega.omega facts mvarId
+        pure true
+      else
+        match ← mvarId.byContra? with
+        | none => pure true
+        | some g =>
+          let (_, g2) ← g.intro1
+          g2.withContext do
+            let lctx ← getLCtx
+            let mut facts : List Expr := []
+            for decl in lctx do
+              if !decl.isImplementationDetail && (← isProp decl.type) then
+                facts := decl.toExpr :: facts
+            Elab.Tactic.Omega.omega facts g2
+            pure true
+  catch _ => pure false) then return true
+  if (← try
+    mvarId.withContext do
+      let ty ← instantiateMVars (← mvarId.getType)
+      if !ty.hasFVar then
+        let prf ← mkDecideProof ty
+        mvarId.assign prf
+        pure true
+      else pure false
+  catch _ => pure false) then return true
+  return false
+
+partial def isNegGoal (e : Expr) : Bool :=
+  match e.consumeMData with
+  | .forallE _ _ b _ => isNegGoal b
+  | x =>
+    match x.getAppFn.consumeMData with
+    | .const n _ => n == ``False || n == ``Empty || n == ``PEmpty || n == ``Not
+    | _ => false
+
+def checkSemanticVacuous (ty : Expr) (isTargetPropDef : Name → Bool) : MetaM Bool := do
+  let expandedTy ← try deltaExpand ty isTargetPropDef catch _ => pure ty
+  runIsolated do
+    forallTelescopeReducing expandedTy fun fvars body => do
+      if isNegGoal body then return false
+      let mut hasPropPremise := false
+      for fv in fvars do
+        let d ← fv.fvarId!.getDecl
+        if d.binderInfo == .default && (← isProp d.type) then
+          hasPropPremise := true
+      if !hasPropPremise then return false
+      let mvar ← mkFreshExprSyntheticOpaqueMVar (.const ``False [])
+      if ← tryCloseGoal mvar.mvarId! then
+        let prf ← mkLambdaFVars fvars (← instantiateMVars mvar)
+        let _ ← check prf
+        return true
+      return false
+
+def checkSemanticTautology (ty : Expr) (isTargetPropDef : Name → Bool) : MetaM Bool := do
+  let expandedTy ← try deltaExpand ty isTargetPropDef catch _ => pure ty
+  runIsolated do
+    let goalInfo? ← forallTelescopeReducing expandedTy fun fvars body => do
+      let mut nonPropFvars : Array Expr := #[]
+      let mut propFvarIds : Array FVarId := #[]
+      for fv in fvars do
+        let d ← fv.fvarId!.getDecl
+        if d.binderInfo == .default && (← isProp d.type) then
+          propFvarIds := propFvarIds.push fv.fvarId!
+        else
+          nonPropFvars := nonPropFvars.push fv
+      if propFvarIds.isEmpty then return none
+      if propFvarIds.any (fun id => body.containsFVar id) then return none
+      let lctx ← getLCtx
+      for fv in nonPropFvars do
+        let d := lctx.get! fv.fvarId!
+        if propFvarIds.any (fun id => d.type.containsFVar id) then return none
+      let goalTy ← mkForallFVars nonPropFvars body
+      return some (goalTy, nonPropFvars.size)
+    let some (goalTy, numIntros) := goalInfo? | return false
+    withLCtx {} {} do
+      let mvar ← mkFreshExprSyntheticOpaqueMVar goalTy
+      let (_, mvar2) ← mvar.mvarId!.introNP numIntros
+      if ← tryCloseGoal mvar2 then
+        let prf ← instantiateMVars mvar
+        let _ ← check prf
+        return true
+      return false
+
+/-- Run semantic cut checks in isolated `CoreM` calls via `.toIO'` so per-theorem
+    heartbeat limits (20,000 heartbeats) are cleanly caught and never abort the main audit. -/
+def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name → Bool) : IO (Bool × Bool) := do
+  let hbCap : Nat := 20000 * 1000
+  let runOne (m : MetaM Bool) : IO Bool := do
+    let initHb ← IO.getNumHeartbeats
+    let ctx : Core.Context := {
+      fileName := "<semantic>"
+      fileMap := default
+      maxHeartbeats := hbCap
+      initHeartbeats := initHb
+    }
+    let st : Core.State := { env := env }
+    match ← (m.run'.run ctx st).toIO' with
+    | .ok (b, _) => pure b
+    | .error _ => pure false
+  let vac ← runOne (checkSemanticVacuous ty isTargetPropDef)
+  if vac then return (true, false)
+  let taut ← runOne (checkSemanticTautology ty isTargetPropDef)
+  return (false, taut)
+
+unsafe def main (args : List String) : IO Unit := do
+  let runSemantic := !(args.contains "--no-semantic")
+  let modArgs := args.filter fun a => a != "--no-semantic"
+  if modArgs.isEmpty then
+    IO.eprintln "Usage: lake env lean --run export_kernel.lean [--no-semantic] <Module1> [Module2 ...]"
     IO.Process.exit 1
   initSearchPath (← findSysroot)
-  let imports := args.toArray.map fun m => { module := m.toName, importAll := true : Import }
-  let env ← importModules imports {}
-  let targetPrefixes := args.map fun m => m.toName
+  enableInitializersExecution
+  let imports := modArgs.toArray.map fun m => { module := m.toName, importAll := true : Import }
+  let env ← importModules imports {} (loadExts := true)
+  let targetPrefixes := modArgs.map fun m => m.toName
 
   let matchesTarget (modName : Name) : Bool :=
     targetPrefixes.any fun p => p == modName || p.isPrefixOf modName
@@ -552,6 +693,26 @@ def main (args : List String) : IO Unit := do
   let mut modMap : Std.HashMap Nat Name := {}
   for idx in [:env.header.moduleNames.size] do
     modMap := modMap.insert idx env.header.moduleNames[idx]!
+
+  -- Precompute non-recursive target-module definitions for safe semantic unfolding
+  let targetNonRecDefs : Std.HashSet Name := Id.run do
+    let mut s : Std.HashSet Name := {}
+    for (name, cinfo) in env.constants.map₁.toList do
+      if isAuxName name then continue
+      match env.getModuleIdxFor? name with
+      | some modIdx =>
+        match modMap[modIdx.toNat]? with
+        | some modName =>
+          if matchesTarget modName then
+            match cinfo with
+            | .defnInfo di =>
+              if !di.value.getUsedConstants.contains name then
+                s := s.insert name
+            | _ => pure ()
+        | none => pure ()
+      | none => pure ()
+    return s
+  let isTargetNonRecDef (n : Name) : Bool := targetNonRecDefs.contains n
 
   let ctx : Core.Context := { fileName := "<audit>", fileMap := default, maxHeartbeats := 0 }
   let state : Core.State := { env := env }
@@ -570,6 +731,11 @@ def main (args : List String) : IO Unit := do
           if b.isProp && !b.usedInType && !b.usedInProof then some b.name else none
         let deadBindingProps := binders.filterMap fun b =>
           if b.isProp && !b.usedInType && !b.usedInProof && b.usedInProofRaw then some b.name else none
+        let (vacPrem, tautGoal) ←
+          if runSemantic && binders.any (fun b => b.isProp && b.isExplicit) then
+            runSemanticCutIO env ti.type isTargetNonRecDef
+          else
+            pure (false, false)
         let pConsts := ti.value.getUsedConstants
         let tConsts := ti.type.getUsedConstants
         let usesFalse := pConsts.any fun c =>
@@ -600,6 +766,8 @@ def main (args : List String) : IO Unit := do
           usesDecide := usesDec
           usesNativeDecide := usesNative
           isTrivialBody := isTrivialExpr ti.value
+          vacuousPremises := vacPrem
+          tautologyGoal := tautGoal
           unsafeDeps := unsafeD
           implementedByDeps := implD
           externDeps := extD
@@ -629,6 +797,8 @@ def main (args : List String) : IO Unit := do
           usesDecide := false
           usesNativeDecide := false
           isTrivialBody := false
+          vacuousPremises := false
+          tautologyGoal := false
           unsafeDeps := #[]
           implementedByDeps := #[]
           externDeps := #[]

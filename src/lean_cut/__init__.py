@@ -1,3 +1,3 @@
-"""lean-cut: Kernel-level proof integrity auditor and CI gate for Lean 4."""
+"""lean-cut: Kernel-level proof integrity auditor, semantic cut checker, and auto-weakener for Lean 4."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -1,5 +1,5 @@
 name: "lean-cut"
-description: "Kernel-level proof integrity auditor and CI gate for Lean 4"
+description: "Kernel-level proof integrity auditor, semantic vacuity checker, and CI gate for Lean 4"
 inputs:
   project:
     description: "Path to the already-built Lean 4 project directory"
@@ -24,6 +24,18 @@ inputs:
     description: "Fail the CI step if verdict is FAIL (true/false)"
     required: false
     default: "true"
+  allow-bv-decide:
+    description: "Treat bv_decide native axioms as WARN instead of FAIL (true/false)"
+    required: false
+    default: "false"
+  allow-native-decide:
+    description: "Treat native_decide axioms as WARN instead of FAIL (true/false)"
+    required: false
+    default: "false"
+  no-semantic:
+    description: "Skip MetaM semantic vacuity & tautology checks (true/false)"
+    required: false
+    default: "false"
 runs:
   using: "composite"
   steps:
@@ -38,6 +50,15 @@ runs:
         fi
         if [ "${{ inputs.strict }}" = "true" ]; then
           EXTRA_FLAGS+=(--strict)
+        fi
+        if [ "${{ inputs.allow-bv-decide }}" = "true" ]; then
+          EXTRA_FLAGS+=(--allow-bv-decide)
+        fi
+        if [ "${{ inputs.allow-native-decide }}" = "true" ]; then
+          EXTRA_FLAGS+=(--allow-native-decide)
+        fi
+        if [ "${{ inputs.no-semantic }}" = "true" ]; then
+          EXTRA_FLAGS+=(--no-semantic)
         fi
         # shellcheck disable=SC2086
         python3 -m lean_cut run \

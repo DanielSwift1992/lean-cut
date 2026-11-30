@@ -2,9 +2,10 @@
 """VI Cut-Preserving Proof Auditor for compiled Lean 4 kernel terms.
 
 Reads JSONL emitted by export_kernel.lean and audits 4 VI levels:
-  Level 1 (Spec & Trust Boundary): sorryAx, custom axioms, native_decide/trustCompiler,
-      unsafe/@[implemented_by]/@[extern] leaks, collapsed/degenerate specification defs
-      (True/False/constant functions referenced in theorem statements), vacuous False.elim.
+  Level 1 (Spec & Trust Boundary): sorryAx, custom axioms, native_decide/bv_decide/trustCompiler,
+      unsafe/@[implemented_by]/@[extern] leaks, collapsed/degenerate specification defs,
+      kernel-verified semantic vacuity (∀ x, ¬P x) and tautological conclusions (∀ x, Q x without P),
+      and vacuous False.elim ignoring an explicit hypothesis.
   Level 2 (VC111 + U9 Exact Image): live use of explicit Prop hypotheses (pruning dead
       let/have chains), unused Prop typeclasses ([StrictLT], [LawfulBEq], ...), and
       structure field projection audits (which fields of a struct binder enter the proof).
@@ -27,12 +28,16 @@ STD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 COMPILER_AXIOMS = {"Lean.ofReduceBool", "Lean.trustCompiler"}
 
 
+def is_bv_decide_axiom(ax: str) -> bool:
+    return "._native.bv_decide." in ax
+
+
+def is_native_decide_axiom(ax: str) -> bool:
+    return ax in COMPILER_AXIOMS or "._native.native_decide." in ax
+
+
 def is_compiler_axiom(ax: str) -> bool:
-    return (
-        ax in COMPILER_AXIOMS
-        or "._native.native_decide." in ax
-        or "._native.bv_decide." in ax
-    )
+    return is_native_decide_axiom(ax) or is_bv_decide_axiom(ax)
 
 
 def is_compiler_aux(name: str) -> bool:
@@ -91,9 +96,15 @@ def tarjan_scc(nodes, adj):
     return sccs
 
 
-def analyze(path: str, label: str, include_aux: bool = False) -> dict:
+def analyze(
+    path: str,
+    label: str,
+    include_aux: bool = False,
+    allow_bv_decide: bool = False,
+    allow_native_decide: bool = False,
+) -> dict:
     raw = []
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line or not line.startswith("{"):
@@ -118,11 +129,15 @@ def analyze(path: str, label: str, include_aux: bool = False) -> dict:
         if reasons:
             degen_defs[d["name"]] = reasons
 
-    # Level 1: Trust boundary & spec degeneracy
+    # Level 1: Trust boundary & spec degeneracy + semantic U8-U9 cut checks
     sorry_hits = [r for r in thms if "sorryAx" in r["axioms"]]
     native_decide_hits = [
         r for r in thms
-        if r.get("usesNativeDecide") or any(is_compiler_axiom(a) for a in r["axioms"])
+        if any(is_native_decide_axiom(a) for a in r["axioms"])
+    ]
+    bv_decide_hits = [
+        r for r in thms
+        if any(is_bv_decide_axiom(a) for a in r["axioms"])
     ]
     custom_ax_hits = []
     for r in thms:
@@ -153,6 +168,9 @@ def analyze(path: str, label: str, include_aux: bool = False) -> dict:
                 bad.append(f"{display_name(tc)}({','.join(degen_defs[tc])})")
         if bad:
             spec_degen_hits.append((bad, r))
+
+    semantic_vacuous_hits = [r for r in thms if r.get("vacuousPremises")]
+    semantic_tautology_hits = [r for r in thms if r.get("tautologyGoal")]
 
     ax_counts = Counter()
     for r in thms:
@@ -237,12 +255,18 @@ def analyze(path: str, label: str, include_aux: bool = False) -> dict:
         fail_reasons.append(f"{len(sorry_hits)} sorryAx leak(s)")
     if custom_ax_hits:
         fail_reasons.append(f"{len(custom_ax_hits)} custom axiom use(s)")
-    if native_decide_hits:
+    if native_decide_hits and not allow_native_decide:
         fail_reasons.append(f"{len(native_decide_hits)} native_decide/trustCompiler use(s)")
+    if bv_decide_hits and not allow_bv_decide:
+        fail_reasons.append(f"{len(bv_decide_hits)} bv_decide native axiom use(s)")
     if trust_leak_hits:
         fail_reasons.append(f"{len(trust_leak_hits)} unsafe/@[implemented_by]/@[extern] leak(s)")
     if spec_degen_hits:
         fail_reasons.append(f"{len(spec_degen_hits)} theorem(s) using collapsed/degenerate spec def")
+    if semantic_vacuous_hits:
+        fail_reasons.append(f"{len(semantic_vacuous_hits)} theorem(s) with semantically vacuous premises")
+    if semantic_tautology_hits:
+        fail_reasons.append(f"{len(semantic_tautology_hits)} theorem(s) with tautological goal (holds without Prop premises)")
     if unused_explicit_prop:
         fail_reasons.append(f"{len(unused_explicit_prop)} theorem(s) with unused explicit Prop hypothesis")
 
@@ -250,6 +274,10 @@ def analyze(path: str, label: str, include_aux: bool = False) -> dict:
         warn_reasons.append(f"{len(unused_implicit_prop)} theorem(s) with unused Prop typeclass binder")
     if struct_field_hits:
         warn_reasons.append(f"{len(struct_field_hits)} struct binder(s) with unused fields in proof")
+    if bv_decide_hits and allow_bv_decide:
+        warn_reasons.append(f"{len(bv_decide_hits)} bv_decide use(s) (allowed by policy)")
+    if native_decide_hits and allow_native_decide:
+        warn_reasons.append(f"{len(native_decide_hits)} native_decide use(s) (allowed by policy)")
 
     verdict = "FAIL" if fail_reasons else ("WARN" if warn_reasons else "PASS")
 
@@ -261,6 +289,8 @@ def analyze(path: str, label: str, include_aux: bool = False) -> dict:
             "dagNodes": r["dagNodes"],
             "unusedProp": sorted(r.get("unusedPropBinders", [])),
             "deadBindingProp": sorted(r.get("deadBindingPropBinders", [])),
+            "vacuousPremises": bool(r.get("vacuousPremises", False)),
+            "tautologyGoal": bool(r.get("tautologyGoal", False)),
             "trustLeaks": sorted(
                 r.get("unsafeDeps", []) + r.get("implementedByDeps", []) + r.get("externDeps", [])
             ),
@@ -288,8 +318,11 @@ def analyze(path: str, label: str, include_aux: bool = False) -> dict:
             "sorry_hits": sorry_hits,
             "custom_ax_hits": custom_ax_hits,
             "native_decide_hits": native_decide_hits,
+            "bv_decide_hits": bv_decide_hits,
             "trust_leak_hits": trust_leak_hits,
             "spec_degen_hits": spec_degen_hits,
+            "semantic_vacuous_hits": semantic_vacuous_hits,
+            "semantic_tautology_hits": semantic_tautology_hits,
             "false_elim_with_unused": false_elim_with_unused,
             "trivial_with_unused_prop": trivial_with_unused_prop,
         },
@@ -335,7 +368,7 @@ def print_text_report(res: dict):
     if res["warn_reasons"]:
         print(f"  WARN reasons: {'; '.join(res['warn_reasons'])}")
 
-    print("\n[LEVEL 1] SPEC DEGENERACY & TRUST BOUNDARY")
+    print("\n[LEVEL 1] SPEC DEGENERACY, SEMANTIC CUT & TRUST BOUNDARY")
     print(f"    Axiom footprint across {c['theorems']} theorems: {l1['axiom_footprint']}")
     print(f"    sorryAx leaks: {len(l1['sorry_hits'])}")
     for r in l1["sorry_hits"][:10]:
@@ -346,12 +379,22 @@ def print_text_report(res: dict):
     print(f"    native_decide / trustCompiler: {len(l1['native_decide_hits'])}")
     for r in l1["native_decide_hits"][:10]:
         print(f"      ! NATIVE-DECIDE: {display_name(r['name'])} ({r['module']})")
+    if l1["bv_decide_hits"]:
+        print(f"    bv_decide native axioms: {len(l1['bv_decide_hits'])}")
+        for r in l1["bv_decide_hits"][:10]:
+            print(f"      ! BV-DECIDE: {display_name(r['name'])} ({r['module']})")
     print(f"    unsafe / @[implemented_by] / @[extern] leaks: {len(l1['trust_leak_hits'])}")
     for leaks, r in l1["trust_leak_hits"][:10]:
         print(f"      ! TRUST-LEAK: {display_name(r['name'])} ({r['module']}): {', '.join(leaks)}")
     print(f"    Theorems relying on collapsed/degenerate spec defs: {len(l1['spec_degen_hits'])}")
     for bad, r in l1["spec_degen_hits"][:15]:
         print(f"      ! DEGEN-SPEC: {display_name(r['name'])} ({r['module']}): {', '.join(bad)}")
+    print(f"    Semantically vacuous premises (kernel proved ∀ x, ¬P x): {len(l1['semantic_vacuous_hits'])}")
+    for r in l1["semantic_vacuous_hits"][:15]:
+        print(f"      ! SEMANTIC-VACUOUS: {display_name(r['name'])} ({r['module']})")
+    print(f"    Tautological goals (kernel proved Q without explicit Prop premises): {len(l1['semantic_tautology_hits'])}")
+    for r in l1["semantic_tautology_hits"][:15]:
+        print(f"      ! TAUTOLOGY-GOAL: {display_name(r['name'])} ({r['module']})")
     if l1["false_elim_with_unused"]:
         print(f"    Vacuous False.elim ignoring an explicit Prop hypothesis: {len(l1['false_elim_with_unused'])}")
         for exp_up, r in l1["false_elim_with_unused"][:10]:
@@ -429,7 +472,7 @@ def build_certificate_json(res: dict) -> dict:
     l2 = res["level2"]
     l3 = res["level3"]
     return {
-        "schema": "vi-cut-certificate/v1",
+        "schema": "vi-cut-certificate/v2",
         "label": res["label"],
         "verdict": res["verdict"],
         "certificate_sha256": res["certificate_sha256"],
@@ -441,8 +484,11 @@ def build_certificate_json(res: dict) -> dict:
             "sorry": [r["name"] for r in l1["sorry_hits"]],
             "custom_axioms": [{"theorem": r["name"], "axioms": ax} for ax, r in l1["custom_ax_hits"]],
             "native_decide": [r["name"] for r in l1["native_decide_hits"]],
+            "bv_decide": [r["name"] for r in l1["bv_decide_hits"]],
             "trust_leaks": [{"theorem": r["name"], "leaks": lk} for lk, r in l1["trust_leak_hits"]],
             "degenerate_specs": [{"theorem": r["name"], "defs": bad} for bad, r in l1["spec_degen_hits"]],
+            "semantic_vacuous": [r["name"] for r in l1["semantic_vacuous_hits"]],
+            "semantic_tautology": [r["name"] for r in l1["semantic_tautology_hits"]],
             "vacuous_false_elim": [{"theorem": r["name"], "unused": up} for up, r in l1["false_elim_with_unused"]],
         },
         "level2_summary": {
@@ -490,12 +536,12 @@ def build_markdown_report(res: dict) -> str:
     cert = build_certificate_json(res)
     badge = {"PASS": "PASS", "WARN": "WARN", "FAIL": "FAIL"}[res["verdict"]]
     lines = [
-        f"# VI Cut Certificate: {res['label']}",
+        f"# lean-cut Certificate: {res['label']}",
         "",
         f"- **Verdict:** `{badge}`",
         f"- **Certificate SHA-256:** `{res['certificate_sha256']}`",
         f"- **Audited:** {res['counts']['theorems']} theorems, {res['counts']['defs']} definitions, {res['counts']['declared_axioms']} declared axioms",
-        f"- **SW10 Blowup:** {cert['level3_summary']['total_dag']:,} DAG nodes -> {cert['level3_summary']['total_tree']:,} tree nodes ({cert['level3_summary']['global_ratio']}x)",
+        f"- **Kernel Blowup:** {cert['level3_summary']['total_dag']:,} DAG nodes -> {cert['level3_summary']['total_tree']:,} tree nodes ({cert['level3_summary']['global_ratio']}x)",
         "",
     ]
     if res["fail_reasons"]:
@@ -510,23 +556,32 @@ def build_markdown_report(res: dict) -> str:
         lines.append("")
 
     l1 = cert["level1_summary"]
-    if any([l1["sorry"], l1["custom_axioms"], l1["native_decide"], l1["trust_leaks"], l1["degenerate_specs"]]):
-        lines.append("## Level 1 Findings (Spec & Trust Boundary)")
+    if any([
+        l1["sorry"], l1["custom_axioms"], l1["native_decide"], l1["bv_decide"],
+        l1["trust_leaks"], l1["degenerate_specs"], l1["semantic_vacuous"], l1["semantic_tautology"],
+    ]):
+        lines.append("## Level 1 Findings (Spec, Semantic Cut & Trust Boundary)")
         for n in l1["sorry"]:
             lines.append(f"- `SORRY`: `{display_name(n)}`")
         for item in l1["custom_axioms"]:
             lines.append(f"- `CUSTOM AXIOM`: `{display_name(item['theorem'])}` uses `{item['axioms']}`")
         for n in l1["native_decide"]:
             lines.append(f"- `NATIVE-DECIDE`: `{display_name(n)}`")
+        for n in l1["bv_decide"]:
+            lines.append(f"- `BV-DECIDE`: `{display_name(n)}`")
         for item in l1["trust_leaks"]:
             lines.append(f"- `TRUST-LEAK`: `{display_name(item['theorem'])}` -> `{item['leaks']}`")
         for item in l1["degenerate_specs"]:
             lines.append(f"- `DEGEN-SPEC`: `{display_name(item['theorem'])}` -> `{item['defs']}`")
+        for n in l1["semantic_vacuous"]:
+            lines.append(f"- `SEMANTIC-VACUOUS`: `{display_name(n)}` (kernel proved premises imply False)")
+        for n in l1["semantic_tautology"]:
+            lines.append(f"- `TAUTOLOGY-GOAL`: `{display_name(n)}` (kernel proved conclusion without explicit Prop premises)")
         lines.append("")
 
     l2 = cert["level2_summary"]
     if l2["unused_explicit_prop"] or l2["unused_implicit_prop"] or l2["unused_struct_fields"]:
-        lines.append("## Level 2 Findings (VC111 & U9 Exact Image)")
+        lines.append("## Level 2 Findings (Unused Premises, Typeclasses & Struct Fields)")
         for item in l2["unused_explicit_prop"][:25]:
             db = f" (dead-binding: `{item['dead_binding']}`)" if item["dead_binding"] else ""
             lines.append(f"- `UNUSED EXPLICIT PROP`: `{display_name(item['theorem'])}` -> `{item['unused']}`{db}")
@@ -548,21 +603,29 @@ def main():
     parser.add_argument("--cert", help="Write deterministic JSON Cut Certificate to path")
     parser.add_argument("--markdown", help="Write GitHub-ready Markdown report to path")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 if verdict is FAIL")
+    parser.add_argument("--allow-bv-decide", action="store_true", help="Treat bv_decide native axioms as WARN instead of FAIL")
+    parser.add_argument("--allow-native-decide", action="store_true", help="Treat native_decide axioms as WARN instead of FAIL")
     parser.add_argument("--include-aux", action="store_true", help="Include compiler-generated aux lemmas")
     args = parser.parse_args()
 
-    res = analyze(args.jsonl_path, args.label, include_aux=args.include_aux)
+    res = analyze(
+        args.jsonl_path,
+        args.label,
+        include_aux=args.include_aux,
+        allow_bv_decide=args.allow_bv_decide,
+        allow_native_decide=args.allow_native_decide,
+    )
     print_text_report(res)
 
     if args.cert:
         cert = build_certificate_json(res)
-        with open(args.cert, "w") as f:
+        with open(args.cert, "w", encoding="utf-8") as f:
             json.dump(cert, f, indent=2, sort_keys=True)
         print(f"\n[Level 4] Wrote Cut Certificate JSON -> {args.cert}")
 
     if args.markdown:
         md = build_markdown_report(res)
-        with open(args.markdown, "w") as f:
+        with open(args.markdown, "w", encoding="utf-8") as f:
             f.write(md)
         print(f"[Level 4] Wrote Markdown Report -> {args.markdown}")
 
