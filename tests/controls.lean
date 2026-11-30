@@ -148,4 +148,29 @@ theorem clean_genuine_negation (n : Nat) (h1 : n > 10) (h2 : n < 5) : False := b
 theorem clean_arithmetic_implication (n : Nat) (h : n > 10) : n > 5 := by
   omega
 
+-- [CLEAN 6] Inductive discrimination uses compiler-generated `Tag.ctorIdx` (@[implemented_by] in Lean 4.36+)
+-- Must NOT be falsely flagged as a user TRUST-LEAK.
+inductive Tag | a | b deriving DecidableEq
+
+theorem clean_inductive_ctorIdx : Tag.a ≠ Tag.b := by
+  intro h
+  cases h
+
+-- [VC12 CONTROL] `instance` carrying an unused Prop typeclass as a typeclass search guard
+-- Must be separated into `unused_instance_prop`, NOT mixed into theorem `unused_implicit_prop`.
+class GuardMarker (α : Type) : Prop where
+  ok : True
+
+class GuardedOut (α : Type) : Prop where
+  out_ok : True
+
+instance instGuardedByMarker {α : Type} [GuardMarker α] : GuardedOut α := ⟨trivial⟩
+
+-- [VC111 CONTROL] Both `h1` and `h2` are live in different branches, and EACH is
+-- leave-one-out redundant, yet dropping BOTH breaks the theorem.
+theorem cheat_leave_one_out_pair (n : Nat) (h1 : n > 10) (h2 : n > 10) : n > 5 := by
+  cases n with
+  | zero => exact absurd h1 (by decide)
+  | succ k => exact Nat.lt_trans (by decide : 5 < 10) h2
+
 end Controls

@@ -182,9 +182,10 @@ def analyze(
         for a in r["axioms"]:
             ax_counts[a] += 1
 
-    # Level 2: VC111 (explicit Prop, implicit/typeclass Prop, structure fields)
+    # Level 2: VC111 & VC12 (explicit Prop, theorem vs instance implicit/typeclass Prop, structure fields)
     unused_explicit_prop = []
     unused_implicit_prop = []
+    unused_instance_prop = []
     struct_field_hits = []
     for r in thms:
         exp_up = [
@@ -198,7 +199,10 @@ def analyze(
         if exp_up:
             unused_explicit_prop.append((exp_up, r))
         if imp_up:
-            unused_implicit_prop.append((imp_up, r))
+            if r.get("isInstance", False):
+                unused_instance_prop.append((imp_up, r))
+            else:
+                unused_implicit_prop.append((imp_up, r))
         for sa in r.get("structAudits", []):
             if not sa.get("escapedWholeInProof", True) and sa.get("unusedFieldsInProof"):
                 struct_field_hits.append((sa, r))
@@ -363,6 +367,7 @@ def analyze(
         "level2": {
             "unused_explicit_prop": unused_explicit_prop,
             "unused_implicit_prop": unused_implicit_prop,
+            "unused_instance_prop": unused_instance_prop,
             "struct_field_hits": struct_field_hits,
         },
         "level3": {
@@ -429,9 +434,10 @@ def print_text_report(res: dict):
     print(f"    Tautological goals (kernel proved Q without explicit Prop premises): {len(l1['semantic_tautology_hits'])}")
     for r in l1["semantic_tautology_hits"][:15]:
         print(f"      ! TAUTOLOGY-GOAL: {display_name(r['name'])} ({r['module']})")
-    print(f"    Semantically redundant Prop hypotheses (kernel proved Q without h): {len(l1['semantic_redundant_hits'])}")
+    print(f"    Semantically redundant Prop hypotheses (leave-one-out; check jointly before dropping >1): {len(l1['semantic_redundant_hits'])}")
     for red, r in l1["semantic_redundant_hits"][:15]:
-        print(f"      ! SEMANTIC-REDUNDANT: {display_name(r['name'])} ({r['module']}): redundant Prop = {red}")
+        note = "  [leave-one-out: verify jointly before dropping multiple]" if len(red) > 1 else "  [leave-one-out]"
+        print(f"      ! SEMANTIC-REDUNDANT: {display_name(r['name'])} ({r['module']}): redundant Prop = {red}{note}")
     if l1["false_elim_with_unused"]:
         print(f"    Vacuous False.elim ignoring an explicit Prop hypothesis: {len(l1['false_elim_with_unused'])}")
         for exp_up, r in l1["false_elim_with_unused"][:10]:
@@ -452,12 +458,20 @@ def print_text_report(res: dict):
         flag_s = f"  [{', '.join(flags)}]" if flags else ""
         print(f"      - {display_name(r['name'])} ({r['module']}): unused Prop = {up}{flag_s}")
     print(
-        f"    Unused IMPLICIT/typeclass Prop binders: {len(l2['unused_implicit_prop'])} / {c['theorems']}"
+        f"    Unused IMPLICIT/typeclass Prop binders (theorems): {len(l2['unused_implicit_prop'])} / {c['theorems']}"
     )
     for up, r in sorted(l2["unused_implicit_prop"], key=lambda x: (-len(x[0]), -x[1]["dagNodes"]))[:15]:
         print(f"      ~ (typeclass/imp) {display_name(r['name'])} ({r['module']}): {up}")
     if len(l2["unused_implicit_prop"]) > 15:
         print(f"      ... and {len(l2['unused_implicit_prop']) - 15} more")
+    if l2["unused_instance_prop"]:
+        print(
+            f"    Unused Prop typeclasses on `instance` decls (info — may be search guards): {len(l2['unused_instance_prop'])}"
+        )
+        for up, r in sorted(l2["unused_instance_prop"], key=lambda x: (-len(x[0]), -x[1]["dagNodes"]))[:10]:
+            print(f"      i (instance-guard?) {display_name(r['name'])} ({r['module']}): {up}")
+        if len(l2["unused_instance_prop"]) > 10:
+            print(f"      ... and {len(l2['unused_instance_prop']) - 10} more")
     print(
         f"    Structure binders with unused fields in proof: {len(l2['struct_field_hits'])}"
     )
@@ -544,6 +558,10 @@ def build_certificate_json(res: dict) -> dict:
                 {"theorem": r["name"], "module": r["module"], "unused": up}
                 for up, r in l2["unused_implicit_prop"]
             ],
+            "unused_instance_prop": [
+                {"instance": r["name"], "module": r["module"], "unused": up}
+                for up, r in l2["unused_instance_prop"]
+            ],
             "unused_struct_fields": [
                 {
                     "theorem": r["name"],
@@ -618,7 +636,8 @@ def build_markdown_report(res: dict) -> str:
         for n in l1["semantic_tautology"]:
             lines.append(f"- `TAUTOLOGY-GOAL`: `{display_name(n)}` (kernel proved conclusion without explicit Prop premises)")
         for item in l1["semantic_redundant"]:
-            lines.append(f"- `SEMANTIC-REDUNDANT`: `{display_name(item['theorem'])}` -> redundant `{item['redundant']}`")
+            note = " (leave-one-out; verify jointly before dropping multiple)" if len(item["redundant"]) > 1 else " (leave-one-out)"
+            lines.append(f"- `SEMANTIC-REDUNDANT`: `{display_name(item['theorem'])}` -> redundant `{item['redundant']}`{note}")
         lines.append("")
 
     l2 = cert["level2_summary"]

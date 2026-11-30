@@ -49,6 +49,7 @@ structure TheoremAudit where
   name : String
   module : String
   kind : String
+  isInstance : Bool
   dagNodes : Nat
   treeNodes : Nat
   hotSubterm : Option HotSubterm
@@ -438,6 +439,17 @@ partial def auditBinders (thmName : Name) (ty : Expr) (val : Expr) : MetaM (Arra
     | _ => pure (bAcc, sAcc)
   loop ty val #[] #[]
 
+/-- True for compiler-generated `<Inductive>.ctorIdx` / `<Inductive>.toCtorIdx`
+    where `<Inductive>` is a genuine `inductInfo` in `env`. In Lean 4.36+, the
+    compiler attaches `@[implemented_by]` to these automatically. -/
+def isCompilerCtorIdx (env : Environment) (n : Name) : Bool :=
+  match n with
+  | .str p "ctorIdx" | .str p "toCtorIdx" =>
+    match env.find? p with
+    | some (.inductInfo _) => true
+    | _ => false
+  | _ => false
+
 /-- Audit a target-module definition (`def`) for specification degeneracy (Level 1):
     constant `True`/`False` predicates or functions ignoring all explicit arguments. -/
 partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : Environment) : MetaM DefAudit := do
@@ -473,7 +485,7 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
   let isConstBody := (expCnt > 0 && liveExp == 0) || isTrue || isFalse
   let cinfo := env.find? name
   let isUns := match cinfo with | some ci => ci.isUnsafe | none => false
-  let hasImpl := (Compiler.getImplementedBy? env name).isSome
+  let hasImpl := (Compiler.getImplementedBy? env name).isSome && !isCompilerCtorIdx env name
   let hasExt := isExtern env name
   pure {
     name := name.toString
@@ -513,7 +525,7 @@ def scanTrustLeaks (env : Environment) (modMap : Std.HashMap Nat Name)
     if ci.isUnsafe then
       unsafeArr := unsafeArr.push c.toString
     if inTarget then
-      if (Compiler.getImplementedBy? env c).isSome then
+      if (Compiler.getImplementedBy? env c).isSome && !isCompilerCtorIdx env c then
         implArr := implArr.push c.toString
       if isExtern env c then
         extArr := extArr.push c.toString
@@ -822,10 +834,12 @@ unsafe def main (args : List String) : IO Unit := do
           a == "Lean.ofReduceBool" || a == "Lean.trustCompiler" ||
           hasSubstr a "._native.native_decide." || hasSubstr a "._native.bv_decide."
         let (unsafeD, implD, extD) := scanTrustLeaks env modMap matchesTarget (tConsts ++ pConsts)
+        let isInst ← try (Lean.Meta.isInstance name) catch _ => pure false
         let recObj : TheoremAudit := {
           name := name.toString
           module := modName.toString
           kind := "thm"
+          isInstance := isInst
           dagNodes := dagN
           treeNodes := treeN
           hotSubterm := hot
@@ -859,6 +873,7 @@ unsafe def main (args : List String) : IO Unit := do
           name := name.toString
           module := modName.toString
           kind := "axiom"
+          isInstance := false
           dagNodes := 1
           treeNodes := 1
           hotSubterm := none

@@ -28,6 +28,12 @@ theorem lemma_top {α : Type} [DummyLaw α] (x : α) : x = x :=
 -- Genuine user of DummyLaw: must NOT be weakened
 theorem lemma_real {α : Type} [DummyLaw α] : True :=
   DummyLaw.ok (α := α)
+
+-- Typeclass instance using [DummyLaw α] as a search guard: must NOT be weakened
+class GuardedProp (α : Type) : Prop where
+  ok : True
+
+instance instGuarded {α : Type} [DummyLaw α] : GuardedProp α := ⟨trivial⟩
 """
 
 
@@ -82,6 +88,8 @@ class TestWeakenFixpoint(unittest.TestCase):
             self.assertIn("theorem lemma_top {α : Type} (x : α)", final_src)
             # Genuine user MUST retain [DummyLaw α]
             self.assertIn("theorem lemma_real {α : Type} [DummyLaw α]", final_src)
+            # Instance search guard MUST remain untouched
+            self.assertIn("instance instGuarded {α : Type} [DummyLaw α]", final_src)
 
 
 if __name__ == "__main__":

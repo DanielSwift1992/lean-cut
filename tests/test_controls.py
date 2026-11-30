@@ -107,9 +107,18 @@ class TestAdversarialControls(unittest.TestCase):
             red_map = {x["theorem"]: x["redundant"] for x in l1["semantic_redundant"]}
             self.assertIn("Controls.cheat_semantic_redundant_premise", red_map)
             self.assertEqual(red_map["Controls.cheat_semantic_redundant_premise"], ["h_fake"])
+            self.assertIn("Controls.cheat_leave_one_out_pair", red_map)
+            self.assertEqual(red_map["Controls.cheat_leave_one_out_pair"], ["h1", "h2"])
+            self.assertIn("leave-one-out: verify jointly before dropping multiple", proc.stdout)
             self.assertNotIn("Controls.clean_genuine_negation", set(l1["semantic_vacuous"]))
             self.assertNotIn("Controls.clean_arithmetic_implication", set(l1["semantic_tautology"]))
             self.assertNotIn("Controls.clean_uses_both", red_map)
+
+            # VC12 instance-guard separation
+            inst_unused = {x["instance"]: x["unused"] for x in l2["unused_instance_prop"]}
+            thm_imp_unused = {x["theorem"]: x["unused"] for x in l2["unused_implicit_prop"]}
+            self.assertIn("Controls.instGuardedByMarker", inst_unused)
+            self.assertNotIn("Controls.instGuardedByMarker", thm_imp_unused)
 
             # Level 2 assertions (explicit Prop + dead-binding + struct fields)
             unused_exp = {x["theorem"]: x for x in l2["unused_explicit_prop"]}
@@ -151,6 +160,7 @@ class TestAdversarialControls(unittest.TestCase):
                 "Controls.clean_uses_all_struct_fields",
                 "Controls.clean_genuine_negation",
                 "Controls.clean_arithmetic_implication",
+                "Controls.clean_inductive_ctorIdx",
             ]:
                 self.assertNotIn(clean, flagged, f"False positive on clean control: {clean}")
 

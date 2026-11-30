@@ -159,6 +159,12 @@ def run_weaken(
         finally:
             jsonl_path.unlink(missing_ok=True)
 
+        skipped_instances = len(res["level2"].get("unused_instance_prop", []))
+        if wave == 1 and skipped_instances:
+            print(
+                f"[weaken] Skipped {skipped_instances} `instance` declaration(s) with unused Prop typeclasses (potential typeclass search guards)."
+            )
+
         candidates = []
         for up_list, thm in res["level2"]["unused_implicit_prop"]:
             for item in up_list:
