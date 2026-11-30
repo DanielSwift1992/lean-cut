@@ -93,7 +93,7 @@ class TestAdversarialControls(unittest.TestCase):
             )
             self.assertEqual([x["theorem"] for x in l1["vacuous_false_elim"]], ["Controls.cheat_vacuous_bypass"])
 
-            # Semantic U8-U9 cut assertions (kernel-verified vacuity & tautology)
+            # Semantic U8-U9 cut assertions (kernel-verified vacuity, MUS core & VC111 joint core)
             self.assertEqual(
                 set(l1["semantic_vacuous"]),
                 {
@@ -101,24 +101,51 @@ class TestAdversarialControls(unittest.TestCase):
                     "Controls.cheat_vacuous_false_spec",
                     "Controls.cheat_semantic_vacuous_def",
                     "Controls.cheat_semantic_vacuous_pair",
+                    "Controls.cheat_vacuous_with_extra",
                 },
             )
+            vac_cores = {x["theorem"]: x["core"] for x in l1["semantic_vacuous_cores"]}
+            self.assertEqual(vac_cores["Controls.cheat_vacuous_with_extra"], ["h_gt", "h_lt"])
+
             self.assertIn("Controls.cheat_semantic_tautology", set(l1["semantic_tautology"]))
-            red_map = {x["theorem"]: x["redundant"] for x in l1["semantic_redundant"]}
-            self.assertIn("Controls.cheat_semantic_redundant_premise", red_map)
-            self.assertEqual(red_map["Controls.cheat_semantic_redundant_premise"], ["h_fake"])
-            self.assertIn("Controls.cheat_leave_one_out_pair", red_map)
-            self.assertEqual(red_map["Controls.cheat_leave_one_out_pair"], ["h1", "h2"])
-            self.assertIn("leave-one-out: verify jointly before dropping multiple", proc.stdout)
+            red_full = {x["theorem"]: x for x in l1["semantic_redundant"]}
+            self.assertEqual(red_full["Controls.cheat_semantic_redundant_premise"]["redundant"], ["h_fake"])
+            self.assertEqual(red_full["Controls.cheat_semantic_redundant_premise"]["jointly_droppable"], ["h_fake"])
+            self.assertFalse(red_full["Controls.cheat_semantic_redundant_premise"]["vc111_overlap"])
+
+            # VC111 overlap case: h1 and h2 each leave-one-out redundant, NOT jointly droppable
+            loo = red_full["Controls.cheat_leave_one_out_pair"]
+            self.assertEqual(loo["redundant"], ["h1", "h2"])
+            self.assertEqual(loo["jointly_droppable"], ["h1"])
+            self.assertEqual(loo["minimal_core"], ["h2"])
+            self.assertTrue(loo["vc111_overlap"])
+            self.assertIn("VC111-OVERLAP", proc.stdout)
+
+            # VC111 jointly droppable case: both h_fake1 and h_fake2 ARE jointly droppable
+            jdrop = red_full["Controls.cheat_jointly_droppable_pair"]
+            self.assertEqual(jdrop["redundant"], ["h_fake1", "h_fake2"])
+            self.assertEqual(jdrop["jointly_droppable"], ["h_fake1", "h_fake2"])
+            self.assertEqual(jdrop["minimal_core"], ["h_real"])
+            self.assertFalse(jdrop["vc111_overlap"])
+
             self.assertNotIn("Controls.clean_genuine_negation", set(l1["semantic_vacuous"]))
             self.assertNotIn("Controls.clean_arithmetic_implication", set(l1["semantic_tautology"]))
-            self.assertNotIn("Controls.clean_uses_both", red_map)
+            self.assertNotIn("Controls.clean_uses_both", red_full)
 
             # VC12 instance-guard separation
             inst_unused = {x["instance"]: x["unused"] for x in l2["unused_instance_prop"]}
             thm_imp_unused = {x["theorem"]: x["unused"] for x in l2["unused_implicit_prop"]}
             self.assertIn("Controls.instGuardedByMarker", inst_unused)
             self.assertNotIn("Controls.instGuardedByMarker", thm_imp_unused)
+
+            # U6/U9 whole-graph transitive Prop & struct-field liveness
+            trans_exp = {x["theorem"]: x["entries"] for x in l2["transitive_unused_explicit_prop"]}
+            self.assertIn("Controls.cheat_transitive_unused_prop", trans_exp)
+            self.assertEqual(trans_exp["Controls.cheat_transitive_unused_prop"][0]["binder"], "h_safe")
+            self.assertIn(
+                "Controls.cheat_underscore_unused",
+                trans_exp["Controls.cheat_transitive_unused_prop"][0]["via"],
+            )
 
             # Level 2 assertions (explicit Prop + dead-binding + struct fields)
             unused_exp = {x["theorem"]: x for x in l2["unused_explicit_prop"]}
@@ -140,6 +167,12 @@ class TestAdversarialControls(unittest.TestCase):
                 struct_hits["Controls.cheat_unused_struct_field"]["unused"],
                 ["isAdmin", "tokenValid"],
             )
+            self.assertIn("Controls.cheat_transitive_struct_field", struct_hits)
+            self.assertEqual(
+                struct_hits["Controls.cheat_transitive_struct_field"]["unused"],
+                ["isAdmin", "tokenValid"],
+            )
+            self.assertTrue(struct_hits["Controls.cheat_transitive_struct_field"]["transitive"])
 
             # ZERO false positives on ALL clean controls
             flagged = (
@@ -150,8 +183,9 @@ class TestAdversarialControls(unittest.TestCase):
                 | degen_thms
                 | set(l1["semantic_vacuous"])
                 | set(l1["semantic_tautology"])
-                | set(red_map.keys())
+                | set(red_full.keys())
                 | set(unused_exp.keys())
+                | set(trans_exp.keys())
                 | set(struct_hits.keys())
             )
             for clean in [
@@ -161,6 +195,7 @@ class TestAdversarialControls(unittest.TestCase):
                 "Controls.clean_genuine_negation",
                 "Controls.clean_arithmetic_implication",
                 "Controls.clean_inductive_ctorIdx",
+                "Controls.clean_transitive_struct_uses_all",
             ]:
                 self.assertNotIn(clean, flagged, f"False positive on clean control: {clean}")
 

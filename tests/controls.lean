@@ -166,11 +166,43 @@ class GuardedOut (α : Type) : Prop where
 
 instance instGuardedByMarker {α : Type} [GuardMarker α] : GuardedOut α := ⟨trivial⟩
 
--- [VC111 CONTROL] Both `h1` and `h2` are live in different branches, and EACH is
--- leave-one-out redundant, yet dropping BOTH breaks the theorem.
+-- [VC111 CONTROL 1] Both `h1` and `h2` are live in different branches, and EACH is
+-- leave-one-out redundant, yet dropping BOTH breaks the theorem (`vc111Overlap = true`).
 theorem cheat_leave_one_out_pair (n : Nat) (h1 : n > 10) (h2 : n > 10) : n > 5 := by
   cases n with
   | zero => exact absurd h1 (by decide)
   | succ k => exact Nat.lt_trans (by decide : 5 < 10) h2
+
+-- [VC111 CONTROL 2] Two live decorative premises that ARE jointly droppable (`vc111Overlap = false`)
+theorem cheat_jointly_droppable_pair (n : Nat) (h_real : n > 10)
+    (h_fake1 : n % 2 = 0) (h_fake2 : n % 3 = 0) : n > 5 := by
+  by_cases c1 : n % 2 = 0
+  · by_cases c2 : n % 3 = 0
+    · omega
+    · exact absurd h_fake2 c2
+  · exact absurd h_fake1 c1
+
+-- [VC111 MUS CONTROL] Vacuous premises with an extra irrelevant premise:
+-- minimal contradictory core must isolate `["h_gt", "h_lt"]` and exclude `h_even`.
+theorem cheat_vacuous_with_extra (n : Nat) (h_even : n % 2 = 0)
+    (h_gt : n > 10) (h_lt : n < 5) : n = 999 := by
+  have _ := h_even
+  omega
+
+-- [U6/U9 TRANSITIVE PROP CONTROL] `h_safe` is forwarded verbatim into a helper that drops it
+theorem cheat_transitive_unused_prop (n : Nat) (h_safe : n > 100) (h_even : n % 2 = 0) :
+    (n + 2) % 2 = 0 :=
+  cheat_underscore_unused n h_safe h_even
+
+-- [U6/U9 TRANSITIVE STRUCT CONTROL] `ctx` is forwarded verbatim to `cheat_unused_struct_field`
+-- which only reads `ctx.userId`, leaving `isAdmin` and `tokenValid` transitively unused
+theorem cheat_transitive_struct_field (ctx : AuthCtx) (h : ctx.userId > 0) : ctx.userId + 1 > 1 :=
+  cheat_unused_struct_field ctx h
+
+-- [CLEAN 7] `ctx` is forwarded verbatim to `clean_uses_all_struct_fields` (uses all 3 fields)
+theorem clean_transitive_struct_uses_all (ctx : AuthCtx)
+    (hu : ctx.userId > 0) (ha : ctx.isAdmin = true) (ht : ctx.tokenValid = true) :
+    ctxSummary ctx = true :=
+  clean_uses_all_struct_fields ctx hu ha ht
 
 end Controls

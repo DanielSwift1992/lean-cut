@@ -10,10 +10,13 @@ structure BinderAudit where
   usedInType : Bool
   usedInProof : Bool
   usedInProofRaw : Bool
+  directUseInProof : Bool
+  forwardedTo : Array String
   deriving ToJson, Inhabited
 
 structure StructFieldAudit where
   binderName : String
+  binderIndex : Nat
   structName : String
   allFields : Array String
   usedFieldsInProof : Array String
@@ -21,6 +24,7 @@ structure StructFieldAudit where
   usedFieldsInType : Array String
   escapedWholeInProof : Bool
   escapedWholeInType : Bool
+  forwardedTo : Array String
   deriving ToJson
 
 structure HotSubterm where
@@ -40,8 +44,10 @@ structure DefAudit where
   isConstFalse : Bool
   isConstantBody : Bool
   isUnsafe : Bool
+  isOpaque : Bool
   hasImplementedBy : Bool
   hasExtern : Bool
+  defConsts : Array String
   canonicalBody : String
   deriving ToJson
 
@@ -57,12 +63,16 @@ structure TheoremAudit where
   unusedPropBinders : Array String
   deadBindingPropBinders : Array String
   redundantPropBinders : Array String
+  jointlyDroppablePropBinders : Array String
+  minimalPremiseCore : Array String
+  vc111Overlap : Bool
   structAudits : Array StructFieldAudit
   usesFalseElim : Bool
   usesDecide : Bool
   usesNativeDecide : Bool
   isTrivialBody : Bool
   vacuousPremises : Bool
+  vacuousCore : Array String
   tautologyGoal : Bool
   canonicalType : String
   unsafeDeps : Array String
@@ -233,17 +243,90 @@ def peelKLams (k : Nat) (e : Expr) : Option Expr :=
     | .lam _ _ b _ => peelKLams k' b
     | _ => none
 
+structure BinderUseState where
+  visited : Std.HashSet (Expr × Nat)
+  directUse : Bool
+  forwarded : Std.HashSet String
+
+/-- Classify how `bvar idx` is used in proof expression `e` (pruning dead `let`/`have` chains):
+    - `directUse := true` if `bvar idx` is used locally or passed to a non-target constant.
+    - `forwarded` lists `"TargetThm#argIdx"` whenever `bvar idx` is passed verbatim as argument
+      `argIdx` to a target-module theorem.
+    Enables whole-graph transitive liveness fixpoint in `auditor.py` (U6/U9). -/
+partial def scanBinderUse (isTargetThm : Name → Bool) (e : Expr) (idx : Nat)
+    : Bool × Array String :=
+  let rec go (e : Expr) (idx : Nat) : StateM BinderUseState Unit := do
+    if !e.hasLooseBVar idx then return
+    if (← get).directUse then return
+    let key := (e, idx)
+    if (← get).visited.contains key then return
+    modify fun s => { s with visited := s.visited.insert key }
+    match e with
+    | .bvar j =>
+      if j == idx then
+        modify fun s => { s with directUse := true }
+    | .mdata _ b => go b idx
+    | .proj _ _ b => go b idx
+    | .lam _ t b _ =>
+      go t idx
+      go b (idx + 1)
+    | .forallE _ t b _ =>
+      go t idx
+      go b (idx + 1)
+    | .letE _ t v b _ =>
+      if hasLiveLooseBVar b 0 then
+        go t idx
+        go v idx
+        go b (idx + 1)
+      else
+        go b (idx + 1)
+    | .app f a =>
+      match f.consumeMData with
+      | .lam _ t inner _ =>
+        if hasLiveLooseBVar inner 0 then
+          go t idx
+          go a idx
+          go inner (idx + 1)
+        else
+          go inner (idx + 1)
+      | _ =>
+        let fn := e.getAppFn.consumeMData
+        let args := e.getAppArgs
+        match fn with
+        | .const cname _ =>
+          if isTargetThm cname then
+            for argIdx in [:args.size] do
+              let arg := args[argIdx]!
+              if arg.consumeMData == .bvar idx then
+                let tag := s!"{cname}#{argIdx}"
+                modify fun s => { s with forwarded := s.forwarded.insert tag }
+              else if arg.hasLooseBVar idx then
+                go arg idx
+            return
+          go f idx
+          go a idx
+        | _ =>
+          go f idx
+          go a idx
+    | _ => pure ()
+  let initState : BinderUseState := { visited := {}, directUse := false, forwarded := {} }
+  let (_, st) := (go e idx).run initState
+  (st.directUse, st.forwarded.toList.toArray)
+
 structure FieldScanState where
   visited : Std.HashSet (Expr × Nat)
   usedFields : Array Bool
   escapedWhole : Bool
+  forwarded : Std.HashSet String
 
 /-- Sound kernel-level field projection analysis for a structure binder `bvar idx : structName`.
-    Detects direct `.proj`, projection function calls (`S.field ... x`), and `casesOn`/`rec`
-    destructuring (`let ⟨f0, f1, ...⟩ := x; body`). If `x` ever escapes as an opaque whole
-    value into any other expression, conservatively sets `escapedWhole := true` (zero false positives). -/
-partial def scanStructFields (env : Environment) (structName : Name) (fieldNames : Array Name)
-    (e : Expr) (idx : Nat) : Array Bool × Bool :=
+    Detects direct `.proj`, projection function calls (`S.field ... x`), `casesOn`/`rec`
+    destructuring (`let ⟨f0, f1, ...⟩ := x; body`), `._proof_` helpers, and direct forwarding
+    into target theorems (resolved transitively in `auditor.py`). If `x` escapes into any
+    other unexpanded expression, conservatively sets `escapedWhole := true`. -/
+partial def scanStructFields (env : Environment) (isTargetThm : Name → Bool)
+    (structName : Name) (fieldNames : Array Name)
+    (e : Expr) (idx : Nat) : Array Bool × Bool × Array String :=
   let numFields := fieldNames.size
   let projMap : Std.HashMap Name Nat := Id.run do
     let mut m : Std.HashMap Name Nat := {}
@@ -341,17 +424,29 @@ partial def scanStructFields (env : Environment) (structName : Name) (fieldNames
                   -- Follow the `argIdx`-th lambda binder of `subTi.value`
                   match peelKLams (argIdx + 1) subTi.value with
                   | some subBody =>
-                    let (subUsed, subEsc) := scanStructFields env structName fieldNames subBody 0
+                    let (subUsed, subEsc, subFwd) := scanStructFields env isTargetThm structName fieldNames subBody 0
                     if subEsc then ok := false
                     for fi in [:numFields] do
                       if subUsed[fi]! then
                         modify fun s => { s with usedFields := s.usedFields.set! fi true }
+                    for tag in subFwd do
+                      modify fun s => { s with forwarded := s.forwarded.insert tag }
                   | none => ok := false
                 else if args[argIdx]!.hasLooseBVar idx then
                   go args[argIdx]! idx
               if !ok then
                 modify fun s => { s with escapedWhole := true }
               return
+          -- Case 5: Direct forwarding to a target-module theorem (resolved by graph fixpoint)
+          if isTargetThm cname then
+            for argIdx in [:args.size] do
+              let arg := args[argIdx]!
+              if arg.consumeMData == .bvar idx then
+                let tag := s!"{cname}#{argIdx}"
+                modify fun s => { s with forwarded := s.forwarded.insert tag }
+              else if arg.hasLooseBVar idx then
+                go arg idx
+            return
           -- General constant application
           go f idx
           go a idx
@@ -363,15 +458,17 @@ partial def scanStructFields (env : Environment) (structName : Name) (fieldNames
     visited := {}
     usedFields := Array.replicate numFields false
     escapedWhole := false
+    forwarded := {}
   }
   let (_, st) := (go e idx).run initState
-  (st.usedFields, st.escapedWhole)
+  (st.usedFields, st.escapedWhole, st.forwarded.toList.toArray)
 
 /-- Walk top-level forallE binders of type paired with lambda binders of proof value.
-    Checks live Prop usage AND structure field projection usage (Level 2). -/
-partial def auditBinders (thmName : Name) (ty : Expr) (val : Expr) : MetaM (Array BinderAudit × Array StructFieldAudit) := do
+    Checks live Prop usage, transitive forwarding edges, AND structure field projection usage (Level 2). -/
+partial def auditBinders (thmName : Name) (isTargetThm : Name → Bool) (ty : Expr) (val : Expr)
+    : MetaM (Array BinderAudit × Array StructFieldAudit) := do
   let env ← getEnv
-  let rec loop (ty val : Expr) (bAcc : Array BinderAudit) (sAcc : Array StructFieldAudit)
+  let rec loop (ty val : Expr) (bIdx : Nat) (bAcc : Array BinderAudit) (sAcc : Array StructFieldAudit)
       : MetaM (Array BinderAudit × Array StructFieldAudit) := do
     match ty with
     | .forallE n d b bi =>
@@ -385,6 +482,11 @@ partial def auditBinders (thmName : Name) (ty : Expr) (val : Expr) : MetaM (Arra
       | .lam _ _ vb _ =>
         let usedInProofRaw := vb.hasLooseBVar 0
         let usedInProof := if usedInProofRaw then hasLiveLooseBVar vb 0 else false
+        let (directUse, fwdEdges) :=
+          if usedInProof && propFlag && !usedInType then
+            scanBinderUse isTargetThm vb 0
+          else
+            (usedInProof, #[])
         let typeHeadStr := match d.getAppFn.consumeMData with
           | .const cn _ => cn.toString
           | _ => ""
@@ -396,6 +498,8 @@ partial def auditBinders (thmName : Name) (ty : Expr) (val : Expr) : MetaM (Arra
           usedInType := usedInType
           usedInProof := usedInProof
           usedInProofRaw := usedInProofRaw
+          directUseInProof := directUse
+          forwardedTo := fwdEdges
         }
         -- Level 2: Structure field projection audit on non-Prop, non-typeclass structures with >= 2 fields
         -- Skip auto-generated structure field accessor theorems (`thmName == sName ++ field`).
@@ -408,8 +512,8 @@ partial def auditBinders (thmName : Name) (ty : Expr) (val : Expr) : MetaM (Arra
                   let isProjThm := sinfo.fieldNames.any fun fn => thmName == sName ++ fn
                   if sinfo.fieldNames.size >= 2 && !isProjThm then
                     let fNames := sinfo.fieldNames
-                    let (usedProofFlags, escProof) := scanStructFields env sName fNames vb 0
-                    let (usedTypeFlags, escType) := scanStructFields env sName fNames b 0
+                    let (usedProofFlags, escProof, fwdProof) := scanStructFields env isTargetThm sName fNames vb 0
+                    let (usedTypeFlags, escType, _) := scanStructFields env (fun _ => false) sName fNames b 0
                     let mut allF : Array String := #[]
                     let mut usedP : Array String := #[]
                     let mut unusedP : Array String := #[]
@@ -421,6 +525,7 @@ partial def auditBinders (thmName : Name) (ty : Expr) (val : Expr) : MetaM (Arra
                       if usedTypeFlags[i]! then usedT := usedT.push fn
                     return sAcc.push {
                       binderName := n.toString
+                      binderIndex := bIdx
                       structName := sName.toString
                       allFields := allF
                       usedFieldsInProof := usedP
@@ -428,16 +533,17 @@ partial def auditBinders (thmName : Name) (ty : Expr) (val : Expr) : MetaM (Arra
                       usedFieldsInType := usedT
                       escapedWholeInProof := escProof
                       escapedWholeInType := escType
+                      forwardedTo := fwdProof
                     }
             | _ => pure ()
           return sAcc
         withLocalDecl n bi d fun fvar =>
-          loop (b.instantiate1 fvar) (vb.instantiate1 fvar) (bAcc.push entry) sAcc'
+          loop (b.instantiate1 fvar) (vb.instantiate1 fvar) (bIdx + 1) (bAcc.push entry) sAcc'
       | _ =>
         -- Proof term is eta-contracted: stop binder pairing conservatively (zero false positives)
         pure (bAcc, sAcc)
     | _ => pure (bAcc, sAcc)
-  loop ty val #[] #[]
+  loop ty val 0 #[] #[]
 
 /-- True for compiler-generated `<Inductive>.ctorIdx` / `<Inductive>.toCtorIdx`
     where `<Inductive>` is a genuine `inductInfo` in `env`. In Lean 4.36+, the
@@ -465,10 +571,10 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
         withLocalDecl n bi d fun fvar =>
           loop (b.instantiate1 fvar) (vb.instantiate1 fvar) expCnt' liveExp'
       | _ =>
-        let pFlag ← try isProp ty catch _ => pure false
+        let pFlag := ty.consumeMData == .sort .zero
         pure (expCnt, liveExp, val, pFlag)
     | _ =>
-      let pFlag ← try isProp ty catch _ => pure false
+      let pFlag := ty.consumeMData == .sort .zero
       pure (expCnt, liveExp, val, pFlag)
   let (expCnt, liveExp, body, retIsProp) ← loop di.type di.value 0 0
   let rec stripDead : Expr → Expr
@@ -498,8 +604,10 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
     isConstFalse := isFalse
     isConstantBody := isConstBody
     isUnsafe := isUns
+    isOpaque := false
     hasImplementedBy := hasImpl
     hasExtern := hasExt
+    defConsts := di.value.getUsedConstants.map (·.toString)
     canonicalBody := canonicalExprString di.type ++ " := " ++ canonicalExprString di.value
   }
 
@@ -693,25 +801,38 @@ def checkSemanticTautology (ty : Expr) (isTargetPropDef : Name → Bool) : MetaM
         return true
       return false
 
-/-- Check if a single explicit `Prop` hypothesis at index `dropIdx` (among all telescope fvars)
-    is semantically redundant: the conclusion can be proved by Lean's kernel from the remaining
-    hypotheses alone, even if the authored proof syntactically used `h` (e.g. via `if`/`absurd`). -/
-def checkSinglePremiseRedundant (ty : Expr) (isTargetPropDef : Name → Bool) (dropPos : Nat) : MetaM Bool := do
+structure SemanticCutResult where
+  vacuousPremises : Bool := false
+  vacuousCore : Array String := #[]
+  tautologyGoal : Bool := false
+  redundantPropBinders : Array String := #[]
+  jointlyDroppablePropBinders : Array String := #[]
+  minimalPremiseCore : Array String := #[]
+  vc111Overlap : Bool := false
+
+/-- Check if dropping every telescope binder whose index is in `dropSet` still allows Lean's
+    kernel to prove `False` (when `proveFalse = true`, for MUS vacuity core) or the theorem's
+    conclusion (when `proveFalse = false`, for VC111 joint redundancy & minimal premise core). -/
+def checkSubsetProves (ty : Expr) (isTargetPropDef : Name → Bool)
+    (dropSet : Std.HashSet Nat) (proveFalse : Bool) : MetaM Bool := do
   let expandedTy ← try deltaExpand ty isTargetPropDef catch _ => pure ty
   runIsolated do
     let goalInfo? ← forallTelescopeReducing expandedTy fun fvars body => do
-      if dropPos >= fvars.size then return none
-      let dropId := fvars[dropPos]!.fvarId!
-      if body.containsFVar dropId then return none
+      let mut dropIds : Array FVarId := #[]
+      for i in [:fvars.size] do
+        if dropSet.contains i then
+          dropIds := dropIds.push fvars[i]!.fvarId!
+      if !proveFalse && dropIds.any (fun id => body.containsFVar id) then return none
       let lctx ← getLCtx
       let mut kept : Array Expr := #[]
       for i in [:fvars.size] do
-        if i == dropPos then continue
+        if dropSet.contains i then continue
         let fv := fvars[i]!
         let d := lctx.get! fv.fvarId!
-        if d.type.containsFVar dropId then return none
+        if dropIds.any (fun id => d.type.containsFVar id) then return none
         kept := kept.push fv
-      let goalTy ← mkForallFVars kept body
+      let target := if proveFalse then .const ``False [] else body
+      let goalTy ← mkForallFVars kept target
       return some (goalTy, kept.size)
     let some (goalTy, numIntros) := goalInfo? | return false
     withLCtx {} {} do
@@ -724,10 +845,15 @@ def checkSinglePremiseRedundant (ty : Expr) (isTargetPropDef : Name → Bool) (d
       return false
 
 /-- Run semantic cut checks in isolated `CoreM` calls via `.toIO'` so per-theorem
-    heartbeat limits are cleanly caught and never abort the main audit. -/
+    heartbeat limits are cleanly caught and never abort the main audit.
+    Computes:
+    - vacuous premises + minimal contradictory subset (`vacuousCore`, MUS)
+    - tautological goals
+    - leave-one-out redundant premises + VC111 joint minimal cut (`jointlyDroppable`,
+      `minimalPremiseCore`, `vc111Overlap`). -/
 def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name → Bool)
     (binders : Array BinderAudit) (alreadyUnused : Array String)
-    : IO (Bool × Bool × Array String) := do
+    : IO SemanticCutResult := do
   let runOne (hb : Nat) (m : MetaM Bool) : IO Bool := do
     let initHb ← IO.getNumHeartbeats
     let ctx : Core.Context := {
@@ -740,23 +866,66 @@ def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name →
     match ← (m.run'.run ctx st).toIO' with
     | .ok (b, _) => pure b
     | .error _ => pure false
-  let vac ← runOne 20000 (checkSemanticVacuous ty isTargetPropDef)
-  if vac then return (true, false, #[])
-  let taut ← runOne 20000 (checkSemanticTautology ty isTargetPropDef)
-  if taut then return (false, true, #[])
-  -- Per-premise semantic redundancy (when 2..6 explicit Prop hypotheses exist)
   let mut expPropPositions : Array (Nat × String) := #[]
   for i in [:binders.size] do
     let b := binders[i]!
     if b.isProp && b.isExplicit && !b.usedInType then
       expPropPositions := expPropPositions.push (i, b.name)
-  let mut redundant : Array String := #[]
+  let vac ← runOne 20000 (checkSemanticVacuous ty isTargetPropDef)
+  if vac then
+    -- Extract a kernel-verified minimal contradictory core (MUS)
+    let mut dropped : Std.HashSet Nat := {}
+    let mut vacCore : Array String := #[]
+    if expPropPositions.size <= 8 then
+      for (pos, bname) in expPropPositions do
+        let cand := dropped.insert pos
+        if ← runOne 8000 (checkSubsetProves ty isTargetPropDef cand true) then
+          dropped := cand
+        else
+          vacCore := vacCore.push bname
+    else
+      vacCore := expPropPositions.map (·.2)
+    return { vacuousPremises := true, vacuousCore := vacCore }
+  let taut ← runOne 20000 (checkSemanticTautology ty isTargetPropDef)
+  if taut then
+    return { tautologyGoal := true }
+  -- Step 1: leave-one-out check on live explicit Prop hypotheses (2..6 premises)
+  let mut liveExpProps : Array (Nat × String) := #[]
+  for (pos, bname) in expPropPositions do
+    if !alreadyUnused.contains bname then
+      liveExpProps := liveExpProps.push (pos, bname)
+  let mut redPairs : Array (Nat × String) := #[]
   if expPropPositions.size >= 2 && expPropPositions.size <= 6 then
-    for (pos, bname) in expPropPositions do
-      if alreadyUnused.contains bname then continue
-      if ← runOne 12000 (checkSinglePremiseRedundant ty isTargetPropDef pos) then
-        redundant := redundant.push bname
-  return (false, false, redundant)
+    for (pos, bname) in liveExpProps do
+      let oneDrop := ({} : Std.HashSet Nat).insert pos
+      if ← runOne 12000 (checkSubsetProves ty isTargetPropDef oneDrop false) then
+        redPairs := redPairs.push (pos, bname)
+  if redPairs.isEmpty then
+    return {}
+  -- Step 2: VC111 joint subset reduction — find maximal jointly droppable subset & minimal core
+  let mut droppedSet : Std.HashSet Nat := {}
+  let mut jointDrop : Array String := #[]
+  if redPairs.size == 1 then
+    let (p0, n0) := redPairs[0]!
+    droppedSet := droppedSet.insert p0
+    jointDrop := #[n0]
+  else
+    for (pos, bname) in redPairs do
+      let cand := droppedSet.insert pos
+      if ← runOne 12000 (checkSubsetProves ty isTargetPropDef cand false) then
+        droppedSet := cand
+        jointDrop := jointDrop.push bname
+  let mut minCore : Array String := #[]
+  for (pos, bname) in liveExpProps do
+    if !droppedSet.contains pos then
+      minCore := minCore.push bname
+  let overlap := jointDrop.size < redPairs.size
+  return {
+    redundantPropBinders := redPairs.map (·.2)
+    jointlyDroppablePropBinders := jointDrop
+    minimalPremiseCore := minCore
+    vc111Overlap := overlap
+  }
 
 unsafe def main (args : List String) : IO Unit := do
   let runSemantic := !(args.contains "--no-semantic")
@@ -777,9 +946,10 @@ unsafe def main (args : List String) : IO Unit := do
   for idx in [:env.header.moduleNames.size] do
     modMap := modMap.insert idx env.header.moduleNames[idx]!
 
-  -- Precompute non-recursive target-module definitions for safe semantic unfolding
-  let targetNonRecDefs : Std.HashSet Name := Id.run do
-    let mut s : Std.HashSet Name := {}
+  -- Precompute non-recursive target-module definitions & target-module theorems
+  let (targetNonRecDefs, targetThms) : Std.HashSet Name × Std.HashSet Name := Id.run do
+    let mut defsSet : Std.HashSet Name := {}
+    let mut thmsSet : Std.HashSet Name := {}
     for (name, cinfo) in env.constants.map₁.toList do
       if isAuxName name then continue
       match env.getModuleIdxFor? name with
@@ -790,12 +960,15 @@ unsafe def main (args : List String) : IO Unit := do
             match cinfo with
             | .defnInfo di =>
               if !di.value.getUsedConstants.contains name then
-                s := s.insert name
+                defsSet := defsSet.insert name
+            | .thmInfo _ =>
+              thmsSet := thmsSet.insert name
             | _ => pure ()
         | none => pure ()
       | none => pure ()
-    return s
+    return (defsSet, thmsSet)
   let isTargetNonRecDef (n : Name) : Bool := targetNonRecDefs.contains n
+  let isTargetThm (n : Name) : Bool := targetThms.contains n
 
   let ctx : Core.Context := { fileName := "<audit>", fileMap := default, maxHeartbeats := 0 }
   let state : Core.State := { env := env }
@@ -809,16 +982,16 @@ unsafe def main (args : List String) : IO Unit := do
       match cinfo with
       | .thmInfo ti =>
         let (dagN, treeN, hot) := measureExpr ti.value
-        let (binders, structAudits) ← (auditBinders name ti.type ti.value).run'
+        let (binders, structAudits) ← (auditBinders name isTargetThm ti.type ti.value).run'
         let unusedProps := binders.filterMap fun b =>
           if b.isProp && !b.usedInType && !b.usedInProof then some b.name else none
         let deadBindingProps := binders.filterMap fun b =>
           if b.isProp && !b.usedInType && !b.usedInProof && b.usedInProofRaw then some b.name else none
-        let (vacPrem, tautGoal, redundantProps) ←
+        let semRes ←
           if runSemantic && binders.any (fun b => b.isProp && b.isExplicit) then
             runSemanticCutIO env ti.type isTargetNonRecDef binders unusedProps
           else
-            pure (false, false, #[])
+            pure ({} : SemanticCutResult)
         let pConsts := ti.value.getUsedConstants
         let tConsts := ti.type.getUsedConstants
         let usesFalse := pConsts.any fun c =>
@@ -846,14 +1019,18 @@ unsafe def main (args : List String) : IO Unit := do
           binders := binders
           unusedPropBinders := unusedProps
           deadBindingPropBinders := deadBindingProps
-          redundantPropBinders := redundantProps
+          redundantPropBinders := semRes.redundantPropBinders
+          jointlyDroppablePropBinders := semRes.jointlyDroppablePropBinders
+          minimalPremiseCore := semRes.minimalPremiseCore
+          vc111Overlap := semRes.vc111Overlap
           structAudits := structAudits
           usesFalseElim := usesFalse
           usesDecide := usesDec
           usesNativeDecide := usesNative
           isTrivialBody := isTrivialExpr ti.value
-          vacuousPremises := vacPrem
-          tautologyGoal := tautGoal
+          vacuousPremises := semRes.vacuousPremises
+          vacuousCore := semRes.vacuousCore
+          tautologyGoal := semRes.tautologyGoal
           canonicalType := canonicalExprString ti.type
           unsafeDeps := unsafeD
           implementedByDeps := implD
@@ -864,9 +1041,30 @@ unsafe def main (args : List String) : IO Unit := do
         }
         IO.println (toJson recObj).compress
       | .defnInfo di =>
-        -- Export target-module definitions so Level 1 can detect collapsed/vacuous specs
+        -- Export target-module definitions so Level 1 & Boundary Cut can audit specs and call graph
         let defObj ← (auditDef name modName di env).run'
         IO.println (toJson defObj).compress
+      | .opaqueInfo oi =>
+        let hasImpl := (Compiler.getImplementedBy? env name).isSome && !isCompilerCtorIdx env name
+        let hasExt := isExtern env name
+        let opqObj : DefAudit := {
+          name := name.toString
+          module := modName.toString
+          kind := "opaque"
+          isPropDef := false
+          explicitParamCount := 0
+          liveExplicitParams := 0
+          isConstTrue := false
+          isConstFalse := false
+          isConstantBody := false
+          isUnsafe := oi.isUnsafe
+          isOpaque := true
+          hasImplementedBy := hasImpl
+          hasExtern := hasExt
+          defConsts := oi.value.getUsedConstants.map (·.toString)
+          canonicalBody := canonicalExprString oi.type ++ " := <opaque>"
+        }
+        IO.println (toJson opqObj).compress
       | .axiomInfo ai =>
         let tConsts := ai.type.getUsedConstants
         let recObj : TheoremAudit := {
@@ -881,12 +1079,16 @@ unsafe def main (args : List String) : IO Unit := do
           unusedPropBinders := #[]
           deadBindingPropBinders := #[]
           redundantPropBinders := #[]
+          jointlyDroppablePropBinders := #[]
+          minimalPremiseCore := #[]
+          vc111Overlap := false
           structAudits := #[]
           usesFalseElim := false
           usesDecide := false
           usesNativeDecide := false
           isTrivialBody := false
           vacuousPremises := false
+          vacuousCore := #[]
           tautologyGoal := false
           canonicalType := canonicalExprString ai.type
           unsafeDeps := #[]

@@ -114,6 +114,7 @@ def analyze(
     items = [r for r in raw if include_aux or not is_compiler_aux(r["name"])]
     thms = [r for r in items if r["kind"] == "thm"]
     defs = [r for r in items if r["kind"] == "def"]
+    opaques = [r for r in items if r["kind"] == "opaque"]
     axioms_decl = [r for r in items if r["kind"] == "axiom"]
 
     # Index degenerate definitions (Level 1)
@@ -182,20 +183,72 @@ def analyze(
         for a in r["axioms"]:
             ax_counts[a] += 1
 
-    # Level 2: VC111 & VC12 (explicit Prop, theorem vs instance implicit/typeclass Prop, structure fields)
+    # Level 2: VC111, VC12 & U6/U9 Whole-Graph Transitive Liveness
+    # 2a. Direct unused binders
     unused_explicit_prop = []
     unused_implicit_prop = []
     unused_instance_prop = []
-    struct_field_hits = []
+
+    # Build whole-graph forwarding table for transitive Prop binder liveness (O(V + E))
+    binder_slots: dict[tuple[str, int], tuple[dict, dict]] = {}
     for r in thms:
-        exp_up = [
-            fmt_binder(b) for b in r.get("binders", [])
-            if b["isProp"] and b["isExplicit"] and not b["usedInType"] and not b["usedInProof"]
-        ]
-        imp_up = [
-            fmt_binder(b) for b in r.get("binders", [])
-            if b["isProp"] and not b["isExplicit"] and not b["usedInType"] and not b["usedInProof"]
-        ]
+        for idx, b in enumerate(r.get("binders", [])):
+            binder_slots[(r["name"], idx)] = (r, b)
+
+    live_prop_slots: set[tuple[str, int]] = set()
+    rev_prop_fwd: dict[tuple[str, int], list[tuple[str, int]]] = defaultdict(list)
+
+    for (tname, idx), (_r, b) in binder_slots.items():
+        if b["usedInType"] or b.get("directUseInProof", b["usedInProof"]):
+            live_prop_slots.add((tname, idx))
+            continue
+        if b["usedInProof"]:
+            fwds = b.get("forwardedTo", [])
+            if not fwds:
+                # Non-Prop or older JSONL lacking forwardedTo -> conservatively live
+                live_prop_slots.add((tname, idx))
+            else:
+                for tag in fwds:
+                    tgt_name, tgt_idx_s = tag.rsplit("#", 1)
+                    tgt = (tgt_name, int(tgt_idx_s))
+                    if tgt not in binder_slots:
+                        # Conservative: target is eta-contracted or unaudited -> treat as live
+                        live_prop_slots.add((tname, idx))
+                    else:
+                        rev_prop_fwd[tgt].append((tname, idx))
+
+    queue = list(live_prop_slots)
+    while queue:
+        cur = queue.pop()
+        for src in rev_prop_fwd.get(cur, ()):
+            if src not in live_prop_slots:
+                live_prop_slots.add(src)
+                queue.append(src)
+
+    transitive_unused_explicit_prop = []
+    transitive_unused_implicit_prop = []
+
+    for r in thms:
+        exp_up = []
+        imp_up = []
+        trans_exp_up = []
+        trans_imp_up = []
+        for idx, b in enumerate(r.get("binders", [])):
+            if not b["isProp"] or b["usedInType"]:
+                continue
+            if not b["usedInProof"]:
+                if b["isExplicit"]:
+                    exp_up.append(fmt_binder(b))
+                else:
+                    imp_up.append(fmt_binder(b))
+            elif (r["name"], idx) not in live_prop_slots:
+                # Transitively dead: forwarded ONLY into dead slots of downstream target theorems
+                via = sorted({tag.rsplit("#", 1)[0] for tag in b.get("forwardedTo", [])})
+                entry = {"binder": fmt_binder(b), "via": via}
+                if b["isExplicit"]:
+                    trans_exp_up.append(entry)
+                elif not r.get("isInstance", False):
+                    trans_imp_up.append(entry)
         if exp_up:
             unused_explicit_prop.append((exp_up, r))
         if imp_up:
@@ -203,8 +256,66 @@ def analyze(
                 unused_instance_prop.append((imp_up, r))
             else:
                 unused_implicit_prop.append((imp_up, r))
+        if trans_exp_up:
+            transitive_unused_explicit_prop.append((trans_exp_up, r))
+        if trans_imp_up:
+            transitive_unused_implicit_prop.append((trans_imp_up, r))
+
+    # 2b. Whole-graph transitive structure field projection fixpoint (U6/U9)
+    struct_slots: dict[tuple[str, int], tuple[dict, dict]] = {}
+    for r in thms:
         for sa in r.get("structAudits", []):
-            if not sa.get("escapedWholeInProof", True) and sa.get("unusedFieldsInProof"):
+            b_idx = sa.get("binderIndex")
+            if b_idx is not None:
+                struct_slots[(r["name"], b_idx)] = (r, sa)
+
+    eff_used_fields: dict[tuple[str, int], set[str]] = {}
+    eff_escaped: dict[tuple[str, int], bool] = {}
+    struct_fwd_edges: dict[tuple[str, int], list[tuple[str, int]]] = {}
+
+    for key, (_r, sa) in struct_slots.items():
+        eff_used_fields[key] = set(sa.get("usedFieldsInProof", []))
+        esc = bool(sa.get("escapedWholeInProof", True))
+        valid_targets = []
+        for tag in sa.get("forwardedTo", []):
+            tgt_name, tgt_idx_s = tag.rsplit("#", 1)
+            tgt = (tgt_name, int(tgt_idx_s))
+            if tgt not in struct_slots or struct_slots[tgt][1]["structName"] != sa["structName"]:
+                esc = True
+            else:
+                valid_targets.append(tgt)
+        eff_escaped[key] = esc
+        struct_fwd_edges[key] = valid_targets
+
+    changed = True
+    while changed:
+        changed = False
+        for key, tgts in struct_fwd_edges.items():
+            for tgt in tgts:
+                if eff_escaped[tgt] and not eff_escaped[key]:
+                    eff_escaped[key] = True
+                    changed = True
+                before = len(eff_used_fields[key])
+                eff_used_fields[key].update(eff_used_fields[tgt])
+                if len(eff_used_fields[key]) > before:
+                    changed = True
+
+    struct_field_hits = []
+    for r in thms:
+        for sa in r.get("structAudits", []):
+            b_idx = sa.get("binderIndex")
+            key = (r["name"], b_idx) if b_idx is not None else None
+            if key is not None and key in eff_escaped:
+                esc = eff_escaped[key]
+                used_set = eff_used_fields[key]
+                unused_list = [f for f in sa.get("allFields", []) if f not in used_set]
+                if not esc and unused_list:
+                    sa_eff = dict(sa)
+                    sa_eff["usedFieldsInProof"] = [f for f in sa.get("allFields", []) if f in used_set]
+                    sa_eff["unusedFieldsInProof"] = unused_list
+                    sa_eff["transitive"] = bool(sa.get("forwardedTo"))
+                    struct_field_hits.append((sa_eff, r))
+            elif not sa.get("escapedWholeInProof", True) and sa.get("unusedFieldsInProof"):
                 struct_field_hits.append((sa, r))
 
     false_elim_with_unused = [
@@ -280,9 +391,13 @@ def analyze(
         fail_reasons.append(f"{len(semantic_redundant_hits)} theorem(s) with semantically redundant Prop hypothesis")
     if unused_explicit_prop:
         fail_reasons.append(f"{len(unused_explicit_prop)} theorem(s) with unused explicit Prop hypothesis")
+    if transitive_unused_explicit_prop:
+        fail_reasons.append(f"{len(transitive_unused_explicit_prop)} theorem(s) with transitively unused explicit Prop hypothesis")
 
     if unused_implicit_prop:
         warn_reasons.append(f"{len(unused_implicit_prop)} theorem(s) with unused Prop typeclass binder")
+    if transitive_unused_implicit_prop:
+        warn_reasons.append(f"{len(transitive_unused_implicit_prop)} theorem(s) with transitively unused Prop typeclass binder")
     if struct_field_hits:
         warn_reasons.append(f"{len(struct_field_hits)} struct binder(s) with unused fields in proof")
     if bv_decide_hits and allow_bv_decide:
@@ -344,8 +459,10 @@ def analyze(
             "raw_items": len(raw),
             "theorems": len(thms),
             "defs": len(defs),
+            "opaques": len(opaques),
             "declared_axioms": len(axioms_decl),
         },
+        "raw_defs": defs + opaques,
         "fingerprints": {
             "theorems": theorem_index,
             "defs": def_hashes,
@@ -366,7 +483,9 @@ def analyze(
         },
         "level2": {
             "unused_explicit_prop": unused_explicit_prop,
+            "transitive_unused_explicit_prop": transitive_unused_explicit_prop,
             "unused_implicit_prop": unused_implicit_prop,
+            "transitive_unused_implicit_prop": transitive_unused_implicit_prop,
             "unused_instance_prop": unused_instance_prop,
             "struct_field_hits": struct_field_hits,
         },
@@ -430,14 +549,22 @@ def print_text_report(res: dict):
         print(f"      ! DEGEN-SPEC: {display_name(r['name'])} ({r['module']}): {', '.join(bad)}")
     print(f"    Semantically vacuous premises (kernel proved ∀ x, ¬P x): {len(l1['semantic_vacuous_hits'])}")
     for r in l1["semantic_vacuous_hits"][:15]:
-        print(f"      ! SEMANTIC-VACUOUS: {display_name(r['name'])} ({r['module']})")
+        vcore = r.get("vacuousCore", [])
+        vc_s = f"  [minimal contradictory core={vcore}]" if vcore else ""
+        print(f"      ! SEMANTIC-VACUOUS: {display_name(r['name'])} ({r['module']}){vc_s}")
     print(f"    Tautological goals (kernel proved Q without explicit Prop premises): {len(l1['semantic_tautology_hits'])}")
     for r in l1["semantic_tautology_hits"][:15]:
         print(f"      ! TAUTOLOGY-GOAL: {display_name(r['name'])} ({r['module']})")
-    print(f"    Semantically redundant Prop hypotheses (leave-one-out; check jointly before dropping >1): {len(l1['semantic_redundant_hits'])}")
+    print(f"    Semantically redundant Prop hypotheses (VC111 joint minimal core): {len(l1['semantic_redundant_hits'])}")
     for red, r in l1["semantic_redundant_hits"][:15]:
-        note = "  [leave-one-out: verify jointly before dropping multiple]" if len(red) > 1 else "  [leave-one-out]"
-        print(f"      ! SEMANTIC-REDUNDANT: {display_name(r['name'])} ({r['module']}): redundant Prop = {red}{note}")
+        jdrop = r.get("jointlyDroppablePropBinders", red)
+        mcore = r.get("minimalPremiseCore", [])
+        overlap = r.get("vc111Overlap", False)
+        if overlap:
+            detail = f"leave-one-out={red}, jointly_droppable={jdrop}, minimal_core={mcore}  [VC111-OVERLAP: do NOT drop all simultaneously]"
+        else:
+            detail = f"jointly_droppable={jdrop}, minimal_core={mcore}"
+        print(f"      ! SEMANTIC-REDUNDANT: {display_name(r['name'])} ({r['module']}): {detail}")
     if l1["false_elim_with_unused"]:
         print(f"    Vacuous False.elim ignoring an explicit Prop hypothesis: {len(l1['false_elim_with_unused'])}")
         for exp_up, r in l1["false_elim_with_unused"][:10]:
@@ -457,6 +584,13 @@ def print_text_report(res: dict):
             flags.append("trivial-body")
         flag_s = f"  [{', '.join(flags)}]" if flags else ""
         print(f"      - {display_name(r['name'])} ({r['module']}): unused Prop = {up}{flag_s}")
+    if l2.get("transitive_unused_explicit_prop"):
+        print(
+            f"    Transitively unused EXPLICIT Prop hypotheses (forwarded only into dead slots): {len(l2['transitive_unused_explicit_prop'])}"
+        )
+        for entries, r in l2["transitive_unused_explicit_prop"][:15]:
+            desc = ", ".join(f"{e['binder']} via {[display_name(v) for v in e['via']]}" for e in entries)
+            print(f"      - [TRANSITIVE] {display_name(r['name'])} ({r['module']}): {desc}")
     print(
         f"    Unused IMPLICIT/typeclass Prop binders (theorems): {len(l2['unused_implicit_prop'])} / {c['theorems']}"
     )
@@ -464,6 +598,15 @@ def print_text_report(res: dict):
         print(f"      ~ (typeclass/imp) {display_name(r['name'])} ({r['module']}): {up}")
     if len(l2["unused_implicit_prop"]) > 15:
         print(f"      ... and {len(l2['unused_implicit_prop']) - 15} more")
+    if l2.get("transitive_unused_implicit_prop"):
+        print(
+            f"    Transitively unused Prop typeclasses (theorems, multi-hop dead chains): {len(l2['transitive_unused_implicit_prop'])}"
+        )
+        for entries, r in l2["transitive_unused_implicit_prop"][:15]:
+            desc = ", ".join(f"{e['binder']} via {[display_name(v) for v in e['via']]}" for e in entries)
+            print(f"      ~ [TRANSITIVE] {display_name(r['name'])} ({r['module']}): {desc}")
+        if len(l2["transitive_unused_implicit_prop"]) > 15:
+            print(f"      ... and {len(l2['transitive_unused_implicit_prop']) - 15} more")
     if l2["unused_instance_prop"]:
         print(
             f"    Unused Prop typeclasses on `instance` decls (info — may be search guards): {len(l2['unused_instance_prop'])}"
@@ -540,8 +683,21 @@ def build_certificate_json(res: dict) -> dict:
             "trust_leaks": [{"theorem": r["name"], "leaks": lk} for lk, r in l1["trust_leak_hits"]],
             "degenerate_specs": [{"theorem": r["name"], "defs": bad} for bad, r in l1["spec_degen_hits"]],
             "semantic_vacuous": [r["name"] for r in l1["semantic_vacuous_hits"]],
+            "semantic_vacuous_cores": [
+                {"theorem": r["name"], "core": r.get("vacuousCore", [])}
+                for r in l1["semantic_vacuous_hits"]
+            ],
             "semantic_tautology": [r["name"] for r in l1["semantic_tautology_hits"]],
-            "semantic_redundant": [{"theorem": r["name"], "redundant": red} for red, r in l1["semantic_redundant_hits"]],
+            "semantic_redundant": [
+                {
+                    "theorem": r["name"],
+                    "redundant": red,
+                    "jointly_droppable": r.get("jointlyDroppablePropBinders", red),
+                    "minimal_core": r.get("minimalPremiseCore", []),
+                    "vc111_overlap": bool(r.get("vc111Overlap", False)),
+                }
+                for red, r in l1["semantic_redundant_hits"]
+            ],
             "vacuous_false_elim": [{"theorem": r["name"], "unused": up} for up, r in l1["false_elim_with_unused"]],
         },
         "level2_summary": {
@@ -554,9 +710,17 @@ def build_certificate_json(res: dict) -> dict:
                 }
                 for up, r in l2["unused_explicit_prop"]
             ],
+            "transitive_unused_explicit_prop": [
+                {"theorem": r["name"], "module": r["module"], "entries": entries}
+                for entries, r in l2.get("transitive_unused_explicit_prop", [])
+            ],
             "unused_implicit_prop": [
                 {"theorem": r["name"], "module": r["module"], "unused": up}
                 for up, r in l2["unused_implicit_prop"]
+            ],
+            "transitive_unused_implicit_prop": [
+                {"theorem": r["name"], "module": r["module"], "entries": entries}
+                for entries, r in l2.get("transitive_unused_implicit_prop", [])
             ],
             "unused_instance_prop": [
                 {"instance": r["name"], "module": r["module"], "unused": up}
@@ -569,6 +733,7 @@ def build_certificate_json(res: dict) -> dict:
                     "struct": sa["structName"],
                     "used": sa["usedFieldsInProof"],
                     "unused": sa["unusedFieldsInProof"],
+                    "transitive": bool(sa.get("transitive", False)),
                 }
                 for sa, r in l2["struct_field_hits"]
             ],
@@ -631,26 +796,49 @@ def build_markdown_report(res: dict) -> str:
             lines.append(f"- `TRUST-LEAK`: `{display_name(item['theorem'])}` -> `{item['leaks']}`")
         for item in l1["degenerate_specs"]:
             lines.append(f"- `DEGEN-SPEC`: `{display_name(item['theorem'])}` -> `{item['defs']}`")
+        vac_cores = {x["theorem"]: x["core"] for x in l1.get("semantic_vacuous_cores", [])}
         for n in l1["semantic_vacuous"]:
-            lines.append(f"- `SEMANTIC-VACUOUS`: `{display_name(n)}` (kernel proved premises imply False)")
+            vc = vac_cores.get(n, [])
+            vc_s = f" (minimal contradictory core: `{vc}`)" if vc else " (kernel proved premises imply False)"
+            lines.append(f"- `SEMANTIC-VACUOUS`: `{display_name(n)}`{vc_s}")
         for n in l1["semantic_tautology"]:
             lines.append(f"- `TAUTOLOGY-GOAL`: `{display_name(n)}` (kernel proved conclusion without explicit Prop premises)")
         for item in l1["semantic_redundant"]:
-            note = " (leave-one-out; verify jointly before dropping multiple)" if len(item["redundant"]) > 1 else " (leave-one-out)"
-            lines.append(f"- `SEMANTIC-REDUNDANT`: `{display_name(item['theorem'])}` -> redundant `{item['redundant']}`{note}")
+            if item.get("vc111_overlap"):
+                lines.append(
+                    f"- `SEMANTIC-REDUNDANT`: `{display_name(item['theorem'])}` -> "
+                    f"leave-one-out=`{item['redundant']}`, jointly_droppable=`{item['jointly_droppable']}`, "
+                    f"minimal_core=`{item['minimal_core']}` (VC111 overlap)"
+                )
+            else:
+                lines.append(
+                    f"- `SEMANTIC-REDUNDANT`: `{display_name(item['theorem'])}` -> "
+                    f"jointly_droppable=`{item['jointly_droppable']}`, minimal_core=`{item['minimal_core']}`"
+                )
         lines.append("")
 
     l2 = cert["level2_summary"]
-    if l2["unused_explicit_prop"] or l2["unused_implicit_prop"] or l2["unused_struct_fields"]:
+    if (
+        l2["unused_explicit_prop"]
+        or l2.get("transitive_unused_explicit_prop")
+        or l2["unused_implicit_prop"]
+        or l2.get("transitive_unused_implicit_prop")
+        or l2["unused_struct_fields"]
+    ):
         lines.append("## Level 2 Findings (Unused Premises, Typeclasses & Struct Fields)")
         for item in l2["unused_explicit_prop"][:25]:
             db = f" (dead-binding: `{item['dead_binding']}`)" if item["dead_binding"] else ""
             lines.append(f"- `UNUSED EXPLICIT PROP`: `{display_name(item['theorem'])}` -> `{item['unused']}`{db}")
+        for item in l2.get("transitive_unused_explicit_prop", [])[:25]:
+            lines.append(f"- `TRANSITIVE UNUSED EXPLICIT PROP`: `{display_name(item['theorem'])}` -> `{item['entries']}`")
         for item in l2["unused_implicit_prop"][:25]:
             lines.append(f"- `UNUSED TYPECLASS PROP`: `{display_name(item['theorem'])}` -> `{item['unused']}`")
+        for item in l2.get("transitive_unused_implicit_prop", [])[:25]:
+            lines.append(f"- `TRANSITIVE UNUSED TYPECLASS PROP`: `{display_name(item['theorem'])}` -> `{item['entries']}`")
         for item in l2["unused_struct_fields"][:25]:
+            tr = " (transitive)" if item.get("transitive") else ""
             lines.append(
-                f"- `UNUSED STRUCT FIELDS`: `{display_name(item['theorem'])}` (`{item['binder']} : {item['struct']}`) unused=`{item['unused']}`"
+                f"- `UNUSED STRUCT FIELDS`: `{display_name(item['theorem'])}` (`{item['binder']} : {item['struct']}`) unused=`{item['unused']}`{tr}"
             )
         lines.append("")
 
