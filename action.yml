@@ -1,5 +1,5 @@
 name: "lean-cut"
-description: "Kernel-level proof integrity auditor, semantic vacuity checker, and CI gate for Lean 4"
+description: "Kernel-term auditor, execution-to-proof boundary checker, PR diff gate, and typeclass weakener for Lean 4"
 inputs:
   project:
     description: "Path to the already-built Lean 4 project directory"
@@ -8,6 +8,14 @@ inputs:
   modules:
     description: "Space-separated root Lean module names to audit"
     required: true
+  entry:
+    description: "Optional space-separated entrypoint def(s) for execution-to-proof boundary cut"
+    required: false
+    default: ""
+  strict-boundary:
+    description: "Treat uncovered executable defs and disconnected specs as FAIL (true/false)"
+    required: false
+    default: "false"
   label:
     description: "Display label for the report and Cut Certificate"
     required: false
@@ -48,6 +56,14 @@ runs:
         if [ -n "${{ inputs.label }}" ]; then
           EXTRA_FLAGS+=(--label "${{ inputs.label }}")
         fi
+        if [ -n "${{ inputs.entry }}" ]; then
+          # shellcheck disable=SC2206
+          ENTRY_ARR=(${{ inputs.entry }})
+          EXTRA_FLAGS+=(--entry "${ENTRY_ARR[@]}")
+        fi
+        if [ "${{ inputs.strict-boundary }}" = "true" ]; then
+          EXTRA_FLAGS+=(--strict-boundary)
+        fi
         if [ "${{ inputs.strict }}" = "true" ]; then
           EXTRA_FLAGS+=(--strict)
         fi
@@ -60,13 +76,15 @@ runs:
         if [ "${{ inputs.no-semantic }}" = "true" ]; then
           EXTRA_FLAGS+=(--no-semantic)
         fi
+        RC=0
         # shellcheck disable=SC2086
         python3 -m lean_cut run \
           --project "${{ inputs.project }}" \
           --cert "${{ inputs.cert }}" \
           --markdown "${{ inputs.markdown }}" \
           "${EXTRA_FLAGS[@]}" \
-          ${{ inputs.modules }}
+          ${{ inputs.modules }} || RC=$?
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "${{ inputs.markdown }}" ]; then
           cat "${{ inputs.markdown }}" >> "$GITHUB_STEP_SUMMARY"
         fi
+        exit "$RC"

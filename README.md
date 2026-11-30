@@ -99,6 +99,8 @@ You can also run without installing via `PYTHONPATH=src python3 -m lean_cut ...`
     project: "."
     modules: "MyRootModule"
     strict: "true"
+    # entry: "MyApp.main"
+    # strict-boundary: "false"
     # allow-bv-decide: "true"
 ```
 

@@ -8,15 +8,23 @@ on:
 jobs:
   self-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ["v4.35.0", "v4.36.0"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install elan & Lean 4
+      - name: Install elan & Lean 4 (${{ matrix.lean }})
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "leanprover/lean4:${{ matrix.lean }}"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Run adversarial control test suite
+      - name: Install package & verify CLI
         run: |
-          PYTHONPATH=src python3 -m unittest discover -s tests -v
+          pip install -e .
+          lean-cut --version
+      - name: Run full test suite
+        run: |
+          python3 -m unittest discover -s tests -v

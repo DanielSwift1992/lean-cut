@@ -2,10 +2,14 @@
 """CLI entrypoint for lean-cut.
 
 Subcommands:
-  lean-cut run [--project DIR] [--no-lake] [--no-semantic] [--allow-bv-decide] [--allow-native-decide]
-               [--label NAME] [--cert PATH] [--markdown PATH] [--save-jsonl PATH] [--strict] MODULE [MODULE ...]
-  lean-cut audit JSONL [LABEL] [--cert PATH] [--markdown PATH] [--allow-bv-decide] [--allow-native-decide] [--strict]
+  lean-cut run [--project DIR] [--entry DEF ...] [--strict-boundary] [--no-lake] [--no-semantic]
+               [--allow-bv-decide] [--allow-native-decide] [--label NAME]
+               [--cert PATH] [--markdown PATH] [--save-jsonl PATH] [--strict] MODULE [MODULE ...]
+  lean-cut boundary [--project DIR] [--entry DEF ...] [--strict-boundary] [--strict]
+                    [--json PATH] [--markdown PATH] MODULE [MODULE ...]
+  lean-cut diff BASE_CERT HEAD_CERT [--markdown PATH] [--strict]
   lean-cut weaken [--project DIR] [--apply] [--max-waves N] [--no-lake] MODULE [MODULE ...]
+  lean-cut audit JSONL [LABEL] [--entry DEF ...] [--cert PATH] [--markdown PATH] [--strict]
 """
 import argparse
 import json
@@ -14,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from lean_cut import __version__
 
 from lean_cut.auditor import (
     analyze,
@@ -224,8 +230,9 @@ def emit_report(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lean-cut",
-        description="Kernel-level proof integrity auditor, semantic cut checker, and auto-weakener for Lean 4.",
+        description="Kernel-term auditor, execution-to-proof boundary checker, PR diff gate, and typeclass weakener for Lean 4.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_run = sub.add_parser(
