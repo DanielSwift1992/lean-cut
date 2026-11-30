@@ -8,3 +8,4 @@ import LeanCut.Seam
 import LeanCut.Diff
 import LeanCut.Weaken
 import LeanCut.Report
+import LeanCut.Elab

@@ -98,6 +98,25 @@ def compareCertificates (base head : AuditResult)
       if cs.status != "STANDS" then
         regressions := regressions.push { tag := "CLAIM-BROKEN", detail := s!"{displayName cs.claim} ({cs.status}: {cs.detail})" }
 
+    -- Detect manifest drift: deleted claims, deleted refusals, or altered entrypoints (SW3b)
+    let bClaims := toSet (bb.claimStatuses.map (·.claim))
+    let hClaims := toSet (hb.claimStatuses.map (·.claim))
+    for c in setDiffSorted bClaims hClaims do
+      regressions := regressions.push { tag := "CLAIM-REMOVED", detail := displayName c }
+
+    let bRefs := toSet (bb.refusalStatuses.map fun r => s!"{r.targetDef} := {r.badDef}")
+    let hRefs := toSet (hb.refusalStatuses.map fun r => s!"{r.targetDef} := {r.badDef}")
+    for r in setDiffSorted bRefs hRefs do
+      regressions := regressions.push { tag := "REFUSAL-REMOVED", detail := r }
+
+    let bEnt := toSet bb.entries
+    let hEnt := toSet hb.entries
+    if !(setDiffSorted bEnt hEnt).isEmpty || !(setDiffSorted hEnt bEnt).isEmpty then
+      regressions := regressions.push {
+        tag := "ENTRIES-CHANGED"
+        detail := s!"{(bb.entries.map displayName).toList} -> {(hb.entries.map displayName).toList}"
+      }
+
     for rs in hb.refusalStatuses do
       if rs.status == "INCONCLUSIVE" then
         warnings := warnings.push { tag := "REFUSAL-INCONCLUSIVE", detail := s!"{displayName rs.targetDef} := {displayName rs.badDef} ({rs.detail})" }
@@ -111,7 +130,7 @@ def compareCertificates (base head : AuditResult)
       }
   | _, _ => pure ()
 
-  -- Statement tampering, spec-def drift, removed theorems, blowup regressions
+  -- Statement tampering, transitive spec-def drift (incl. def -> opaque), removed theorems, blowup regressions
   let bThms : Std.HashMap String TheoremFingerprint :=
     base.theoremFingerprints.foldl (fun m t => m.insert t.name t) {}
   let hThms : Std.HashMap String TheoremFingerprint :=
@@ -126,11 +145,38 @@ def compareCertificates (base head : AuditResult)
   let removedThms := setDiffSorted bThmSet hThmSet
   let addedThms := setDiffSorted hThmSet bThmSet
 
-  let mut changedDefs : Std.HashSet String := {}
+  -- Seed directly changed or removed defs (catches body edits AND `def -> opaque` transitions)
+  let mut directChangedDefs : Std.HashSet String := {}
   for (dname, hHash) in hDefs.toList do
     if let some bHash := bDefs[dname]? then
       if bHash != hHash then
-        changedDefs := changedDefs.insert dname
+        directChangedDefs := directChangedDefs.insert dname
+  for (dname, _) in bDefs.toList do
+    if !hDefs.contains dname then
+      directChangedDefs := directChangedDefs.insert dname
+
+  -- Propagate changed defs backward along `defFingerprints.deps` in O(V + E)
+  -- so 2-hop / k-hop helper weakening (T -> Spec -> InnerLimit) is caught without bloating JSON!
+  let mut revDefAdj : Std.HashMap String (Array String) := {}
+  for d in head.defFingerprints do
+    for dep in d.deps do
+      let prev := revDefAdj.getD dep #[]
+      revDefAdj := revDefAdj.insert dep (prev.push d.name)
+  for d in base.defFingerprints do
+    for dep in d.deps do
+      let prev := revDefAdj.getD dep #[]
+      revDefAdj := revDefAdj.insert dep (prev.push d.name)
+
+  let mut changedDefs : Std.HashSet String := directChangedDefs
+  let mut dQueue : Array String := directChangedDefs.toList.toArray
+  let mut dqHead : Nat := 0
+  while dqHead < dQueue.size do
+    let cur := dQueue[dqHead]!
+    dqHead := dqHead + 1
+    for caller in revDefAdj.getD cur #[] do
+      if !changedDefs.contains caller then
+        changedDefs := changedDefs.insert caller
+        dQueue := dQueue.push caller
 
   for t in removedThms do
     let item : DiffItem := { tag := "THEOREM-REMOVED", detail := displayName t }

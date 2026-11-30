@@ -203,18 +203,14 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
         parametricDefs := paramForThisThm
       }
 
-  -- Helper: extract explicit Prop premises (SW3a acting premises) of a theorem
+  -- Helper: extract explicit Prop premises (SW3a acting premises) directly from theorem type
+  -- (works even when the proof term is eta-contracted!).
   let thmByName : Std.HashMap String TheoremAudit :=
     thms.foldl (fun m r => m.insert r.name r) {}
   let getActingPremises (tname : String) : Array String :=
     match thmByName[tname]? with
     | none => #[]
-    | some r =>
-      r.binders.filterMap fun b =>
-        if b.isProp && b.isExplicit then
-          let head := if b.typeHead.isEmpty then b.name else s!"{b.name}:{displayName b.typeHead}"
-          some head
-        else none
+    | some r => r.typeExplicitPropPremises
 
   -- 4. Classify every reachable executable def
   let mut trustEscapes : Array SeamEscapeItem := #[]
@@ -410,6 +406,7 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
         else
           let mut refutedBy : Array String := #[]
           let mut bypassed : Array String := #[]
+          let mut invalidTypes : Array String := #[]
           let mut inconc : Array String := #[]
           for tname in covering do
             let outcome ← match extracted.env.find? tname.toName with
@@ -422,14 +419,24 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
             match outcome with
             | .refuted => refutedBy := refutedBy.push tname
             | .bypassed => bypassed := bypassed.push tname
+            | .invalidType => invalidTypes := invalidTypes.push tname
             | .inconclusive => inconc := inconc.push tname
-          if !refutedBy.isEmpty then
+          if !invalidTypes.isEmpty then
+            failedRefusalCount := failedRefusalCount + 1
+            refusalStatuses := refusalStatuses.push {
+              targetDef := realName
+              badDef := badName
+              status := "INVALID"
+              bypassedTheorems := #[]
+              detail := s!"type mismatch between {displayName realName} and {displayName badName}"
+            }
+          else if !refutedBy.isEmpty then
             refusalStatuses := refusalStatuses.push {
               targetDef := realName
               badDef := badName
               status := "REFUTED"
               bypassedTheorems := bypassed
-              detail := s!"kernel proved ¬T[{displayName realName} := {displayName badName}] on {refutedBy.size}/{covering.size} theorem(s) (e.g. {displayName refutedBy[0]!})"
+              detail := s!"Meta.check proved ¬T[{displayName realName} := {displayName badName}] on {refutedBy.size}/{covering.size} theorem(s) (e.g. {displayName refutedBy[0]!})"
             }
           else if inconc.isEmpty && !bypassed.isEmpty then
             failedRefusalCount := failedRefusalCount + 1
@@ -447,7 +454,7 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
               badDef := badName
               status := "INCONCLUSIVE"
               bypassedTheorems := bypassed
-              detail := s!"kernel probe proved neither ¬T nor T->T' on {inconc.size}/{covering.size} theorem(s) (SW0: not a refusal witness)"
+              detail := s!"bounded probe proved neither ¬T nor T->T' on {inconc.size}/{covering.size} theorem(s) (SW0: not a refusal witness)"
             }
 
   let coverageTenths :=

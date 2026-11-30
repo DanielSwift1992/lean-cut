@@ -104,6 +104,7 @@ structure TheoremAudit where
   treeNodes : Nat
   hotSubterm : Option HotSubterm
   binders : Array BinderAudit
+  typeExplicitPropPremises : Array String := #[]
   unusedPropBinders : Array String
   deadBindingPropBinders : Array String
   redundantPropBinders : Array String
@@ -250,6 +251,7 @@ structure TheoremFingerprint where
 structure DefFingerprint where
   name : String
   bodySha256 : String
+  deps : Array String := #[]
   deriving ToJson, FromJson, Inhabited
 
 structure SeamEscapeItem where

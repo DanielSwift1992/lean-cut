@@ -518,37 +518,24 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
 
   let verdict := if !failReasons.isEmpty then "FAIL" else if !warnReasons.isEmpty then "WARN" else "PASS"
 
-  -- Alpha-invariant fingerprints & deterministic SHA-256 certificate
-  let mut defFps : Array DefFingerprint := #[]
+  -- Alpha-invariant & universe-invariant DAG fingerprints + compact def-edge graph (O(V + E))
+  let allDefLike := (defs ++ opaques).qsort (fun a b => a.name < b.name)
   let mut defSet : Std.HashSet String := {}
-  let mut defAdj : Std.HashMap String (Array String) := {}
-  for d in defs do
+  for d in allDefLike do
     if !d.canonicalBody.isEmpty then
-      defFps := defFps.push { name := d.name, bodySha256 := Hash.sha256Short d.canonicalBody }
       defSet := defSet.insert d.name
-    defAdj := defAdj.insert d.name d.defConsts
 
-  -- Transitive closure of target `defs` reachable from a theorem's statement (U4 / SW3b):
-  -- catches silent weakening of multi-hop helper definitions (T -> Spec -> Helper) in `diff`.
+  let mut defFps : Array DefFingerprint := #[]
+  for d in allDefLike do
+    if !d.canonicalBody.isEmpty then
+      let localDeps := dedupSort <| d.defConsts.filter fun c => c != d.name && defSet.contains c
+      defFps := defFps.push { name := d.name, bodySha256 := d.canonicalBody, deps := localDeps }
+
   let mut thmFps : Array TheoremFingerprint := #[]
   let mut digestParts : Array String := #[]
   for r in thms do
-    let typeHash := if r.canonicalType.isEmpty then "" else Hash.sha256Short r.canonicalType
-    let mut visitedDefs : Std.HashSet String := {}
-    let mut dQueue : Array String := #[]
-    for c in r.typeConsts do
-      if defSet.contains c && !visitedDefs.contains c then
-        visitedDefs := visitedDefs.insert c
-        dQueue := dQueue.push c
-    let mut qIdx : Nat := 0
-    while qIdx < dQueue.size do
-      let cur := dQueue[qIdx]!
-      qIdx := qIdx + 1
-      for nxt in defAdj.getD cur #[] do
-        if defSet.contains nxt && !visitedDefs.contains nxt then
-          visitedDefs := visitedDefs.insert nxt
-          dQueue := dQueue.push nxt
-    let specDefs := dedupSort dQueue
+    let typeHash := r.canonicalType
+    let specDefs := dedupSort <| r.typeConsts.filter fun c => defSet.contains c
     thmFps := thmFps.push {
       name := r.name
       module := r.module

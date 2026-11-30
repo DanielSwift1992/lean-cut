@@ -71,7 +71,7 @@ def printAuditReport (res : AuditResult) : IO Unit := do
     for h in res.falseElimUnusedHits.extract 0 (min 10 res.falseElimUnusedHits.size) do
       IO.println s!"      ! VACUOUS-BYPASS: {displayName h.theoremName} (unused Prop: {h.unused.toList})"
 
-  IO.println "\n[LEVEL 2] VC111 & U9 EXACT IMAGE: UNUSED HYPOTHESES, TYPECLASSES & STRUCT FIELDS"
+  IO.println "\n[LEVEL 2] BINDER LIVENESS, TYPECLASSES & STRUCT FIELDS"
   IO.println s!"    Unused EXPLICIT Prop hypotheses: {res.unusedExplicitProp.size} / {res.theoremCount}"
   for h in res.unusedExplicitProp.extract 0 (min 20 res.unusedExplicitProp.size) do
     let mut flags : Array String := #[]
@@ -103,7 +103,7 @@ def printAuditReport (res : AuditResult) : IO Unit := do
   for h in res.structFieldHits.extract 0 (min 15 res.structFieldHits.size) do
     IO.println s!"      ~ {displayName h.theoremName} ({h.binder} : {h.structName}): used={h.used.toList}  UNUSED={h.unused.toList}"
 
-  IO.println "\n[LEVEL 3] SW10 & EF12: TACTIC BLOWUP HOTSPOTS & CUT SKELETON"
+  IO.println "\n[LEVEL 3] PROOF TERM SIZE & DEPENDENCY GRAPH"
   IO.println s!"    Total DAG nodes: {res.totalDag}  |  Total tree nodes: {res.totalTree}  |  Global ratio: {fmtTenths res.globalRatioTenths}x"
   if !res.topBlowups.isEmpty then
     IO.println "    Top blowup ratios (DAG >= 50) + hotspot subterm:"
@@ -121,7 +121,7 @@ def printAuditReport (res : AuditResult) : IO Unit := do
 
 def printSeamReport (s : SeamReport) : IO Unit := do
   IO.println s!"\n{sep}"
-  IO.println "EXECUTION-TO-PROOF SEAM CUT (SW1-SW3b / VC111 T[d := f])"
+  IO.println "EXECUTION-TO-PROOF SEAM CUT"
   IO.println sep
   IO.println s!"Seam Verdict: {s.verdict}  |  Entries: {(s.entries.map displayName).toList}"
   IO.println s!"Reachable exec defs: {s.reachableExecDefs}  |  Verified: {s.verifiedCount} ({fmtTenths s.coverageTenths}%)  |  Declared premises: {s.declaredPremiseCount}  |  Trust escapes: {s.trustEscapeCount}  |  Uncovered: {s.uncoveredCount}  |  Disconnected: {s.disconnectedCount}  |  Parametric specs: {s.parametricCount}"

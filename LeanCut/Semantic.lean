@@ -70,31 +70,60 @@ def tryCloseGoal (mvarId : MVarId) (useOmega : Bool := true) (allowAssumption : 
       if (← try g.refl; pure true catch _ => pure false) then return true
       if (← try g.assumption; pure true catch _ => pure false) then return true
   if useOmega then
-    if (← try
-      mvarId.withContext do
-        let ty ← instantiateMVars (← mvarId.getType)
-        if ty.consumeMData == .const ``False [] then
-          let lctx ← getLCtx
-          let mut facts : List Expr := []
-          for decl in lctx do
-            if !decl.isImplementationDetail && (← isProp decl.type) then
-              facts := decl.toExpr :: facts
-          Elab.Tactic.Omega.omega facts mvarId
-          pure true
-        else
-          match ← mvarId.byContra? with
-          | none => pure true
-          | some g =>
-            let (_, g2) ← g.intro1
-            g2.withContext do
-              let lctx ← getLCtx
-              let mut facts : List Expr := []
-              for decl in lctx do
-                if !decl.isImplementationDetail && (← isProp decl.type) then
-                  facts := decl.toExpr :: facts
-              Elab.Tactic.Omega.omega facts g2
-              pure true
-    catch _ => pure false) then return true
+    let omegaOk ← runIsolated do
+      try
+        mvarId.withContext do
+          let ty ← instantiateMVars (← mvarId.getType)
+          if ty.consumeMData == .const ``False [] then
+            let lctx ← getLCtx
+            let mut facts : List Expr := []
+            for decl in lctx do
+              if !decl.isImplementationDetail && (← isProp decl.type) then
+                facts := decl.toExpr :: facts
+            Elab.Tactic.Omega.omega facts mvarId
+            pure true
+          else
+            match ← mvarId.byContra? with
+            | none => pure true
+            | some g =>
+              let (_, g2) ← g.intro1
+              g2.withContext do
+                let lctx ← getLCtx
+                let mut facts : List Expr := []
+                for decl in lctx do
+                  if !decl.isImplementationDetail && (← isProp decl.type) then
+                    facts := decl.toExpr :: facts
+                Elab.Tactic.Omega.omega facts g2
+                pure true
+      catch _ => pure false
+    if omegaOk then
+      -- Re-run outside rollback so `mvarId` is cleanly assigned only when omega succeeds
+      let _ ← try
+        mvarId.withContext do
+          let ty ← instantiateMVars (← mvarId.getType)
+          if ty.consumeMData == .const ``False [] then
+            let lctx ← getLCtx
+            let mut facts : List Expr := []
+            for decl in lctx do
+              if !decl.isImplementationDetail && (← isProp decl.type) then
+                facts := decl.toExpr :: facts
+            Elab.Tactic.Omega.omega facts mvarId
+            pure true
+          else
+            match ← mvarId.byContra? with
+            | none => pure true
+            | some g =>
+              let (_, g2) ← g.intro1
+              g2.withContext do
+                let lctx ← getLCtx
+                let mut facts : List Expr := []
+                for decl in lctx do
+                  if !decl.isImplementationDetail && (← isProp decl.type) then
+                    facts := decl.toExpr :: facts
+                Elab.Tactic.Omega.omega facts g2
+                pure true
+      catch _ => pure false
+      return true
   if (← try
     mvarId.withContext do
       let ty ← instantiateMVars (← mvarId.getType)
@@ -111,7 +140,7 @@ partial def isNegGoal (e : Expr) : Bool :=
   | .forallE _ _ b _ => isNegGoal b
   | x =>
     match x.getAppFn.consumeMData with
-    | .const n _ => n == ``False || n == ``Empty || n == ``PEmpty || n == ``Not
+    | .const n _ => n == ``False || n == ``Empty || n == ``PEmpty || n == ``Not || n == ``Ne
     | _ => false
 
 def checkSemanticVacuous (expandedTy : Expr) (useOmega : Bool) : MetaM Bool := do
@@ -259,18 +288,21 @@ def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name →
   if taut then
     return { tautologyGoal := true }
   let mut liveExpProps : Array (Nat × String) := #[]
+  let mut unusedDropBase : Std.HashSet Nat := {}
   for (pos, bname) in expPropPositions do
-    if !alreadyUnused.contains bname then
+    if alreadyUnused.contains bname then
+      unusedDropBase := unusedDropBase.insert pos
+    else
       liveExpProps := liveExpProps.push (pos, bname)
   let mut redPairs : Array (Nat × String) := #[]
-  if expPropPositions.size >= 2 && expPropPositions.size <= 6 then
+  if liveExpProps.size >= 2 && expPropPositions.size <= 6 then
     for (pos, bname) in liveExpProps do
-      let oneDrop := ({} : Std.HashSet Nat).insert pos
+      let oneDrop := unusedDropBase.insert pos
       if ← runMetaBoolIO env 600 (checkSubsetProves expandedTy useOmega oneDrop false) then
         redPairs := redPairs.push (pos, bname)
   if redPairs.isEmpty then
     return {}
-  let mut droppedSet : Std.HashSet Nat := {}
+  let mut droppedSet : Std.HashSet Nat := unusedDropBase
   let mut jointDrop : Array String := #[]
   if redPairs.size == 1 then
     let (p0, n0) := redPairs[0]!
@@ -443,18 +475,26 @@ def checkDefParametricIO (env : Environment) (thmTy : Expr) (defName : Name)
           | _ => none
         proveConditionalReplacement expandedTy replaced (some fvar)
 
-/-- Three-valued SW0/SW4 outcome for a refusal counterexample `realDef := badDef`:
-    - `refuted`: Lean's kernel verified a proof of `¬ T[realDef := badDef]` (true refusal witness)
-    - `bypassed`: Lean's kernel verified `T → T[realDef := badDef]` (spec accepts the bad stub)
+/-- Three-valued + type-checked SW0/SW4 outcome for a refusal counterexample `realDef := badDef`:
+    - `refuted`: Meta.check verified a proof of `¬ T[realDef := badDef]` (true refusal witness)
+    - `bypassed`: Meta.check verified `T → T[realDef := badDef]` (spec accepts the bad stub)
+    - `invalidType`: `badDef` does not have the same type (or universe arity) as `realDef`
     - `inconclusive`: bounded probe proved neither (by SW0, NOT a refusal witness) -/
 inductive RefusalOutcome where
   | refuted
   | bypassed
+  | invalidType
   | inconclusive
   deriving BEq, Inhabited
 
 /-- Generate a small set of concrete closed sample terms of type `ty` for SW4 refutation witnesses. -/
-private def sampleTermsForType (ty : Expr) : MetaM (Array Expr) := do
+private def sampleTermsForType (ty : Expr) (bi : BinderInfo := .default) : MetaM (Array Expr) := do
+  -- For typeclass binders `[C α]`, try typeclass synthesis first
+  if bi == .instImplicit then
+    try
+      let inst ← synthInstance ty
+      return #[inst]
+    catch _ => return #[]
   let ty' ← whnfR ty
   match ty'.getAppFn.consumeMData with
   | .const ``Nat _ => return #[mkNatLit 0, mkNatLit 1, mkNatLit 2]
@@ -470,7 +510,16 @@ private def sampleTermsForType (ty : Expr) : MetaM (Array Expr) := do
     if args.size == 1 then return #[mkApp (.const ``Option.none [u]) args[0]!]
     else return #[]
   | _ =>
-    -- Fall back to `Inhabited.default` if synthesized
+    -- Fall back to `synthInstance` if class, otherwise `Inhabited.default`
+    try
+      let env ← getEnv
+      match ty'.getAppFn.consumeMData with
+      | .const cn _ =>
+        if isClass env cn then
+          let inst ← synthInstance ty'
+          return #[inst]
+      | _ => pure ()
+    catch _ => pure ()
     try
       let u ← getLevel ty'
       match u with
@@ -481,7 +530,7 @@ private def sampleTermsForType (ty : Expr) : MetaM (Array Expr) := do
       | _ => return #[]
     catch _ => return #[]
 
-/-- Try to construct a kernel-verified proof of `¬ targetTy` (i.e. `targetTy → False`)
+/-- Try to construct a Meta.check-verified proof of `¬ targetTy` (i.e. `targetTy → False`)
     by instantiating leading quantifiers with small concrete witnesses (up to 16 combinations)
     and proving `False` via `contradiction`, `omega`, or closed `decide`. -/
 private def tryProveNegation (targetTy : Expr) : MetaM Bool := do
@@ -494,7 +543,7 @@ private def tryProveNegation (targetTy : Expr) : MetaM Bool := do
       | f + 1 => do
         if acc.isEmpty then return acc
         match e.consumeMData with
-        | .forallE _ d b _ =>
+        | .forallE _ d b bi =>
           let mut next : Array (Array Expr) := #[]
           for pref in acc do
             if next.size >= 16 then break
@@ -512,7 +561,7 @@ private def tryProveNegation (targetTy : Expr) : MetaM Bool := do
                 let p ← instantiateMVars m
                 next := next.push (pref.push p)
             else
-              let samples ← sampleTermsForType dInst
+              let samples ← sampleTermsForType dInst bi
               for s in samples do
                 if next.size >= 16 then break
                 next := next.push (pref.push s)
@@ -565,15 +614,21 @@ private def tryProveNegation (targetTy : Expr) : MetaM Bool := do
       3. `inconclusive`: neither direction closed within budget (not counted as a refusal) -/
 def checkDefRefusalIO (env : Environment) (thmTy : Expr) (realDef badDef : Name)
     (isTargetPropDef : Name → Bool) : IO RefusalOutcome := do
-  let some realCi := env.find? realDef | return .inconclusive
-  let some badCi := env.find? badDef | return .inconclusive
+  let some realCi := env.find? realDef | return .invalidType
+  let some badCi := env.find? badDef | return .invalidType
   let expandedTy ← expandPropDefsIO env thmTy realDef isTargetPropDef
   let lvlInsts := collectConstLevels realDef expandedTy
   if lvlInsts.size != 1 then
     return .inconclusive
   let us := lvlInsts[0]!
   if realCi.levelParams.length != us.length || badCi.levelParams.length != us.length then
-    return .inconclusive
+    return .invalidType
+  -- Verify `realDef` and `badDef` have definitionally equal types before running probes!
+  let realTy := realCi.type.instantiateLevelParams realCi.levelParams us
+  let badTy := badCi.type.instantiateLevelParams badCi.levelParams us
+  let typesCompat ← runMetaBoolIO env 400 (isDefEq realTy badTy)
+  if !typesCompat then
+    return .invalidType
   let replacedRaw := expandedTy.replace fun sub =>
     match sub with
     | .const c _ => if c == realDef then some (.const badDef us) else none

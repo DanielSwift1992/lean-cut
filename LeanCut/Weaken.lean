@@ -10,12 +10,15 @@ namespace LeanCut.Weaken
 private def resolveModuleFile (projectDir : System.FilePath) (modName : String)
     : IO (Option System.FilePath) := do
   let parts := modName.splitOn "."
-  let mut p := projectDir
-  for part in parts.dropLast do
-    p := p / part
-  let last := parts.getLastD modName
-  let cand := p / s!"{last}.lean"
+  let buildPath (base : System.FilePath) : System.FilePath := Id.run do
+    let mut p := base
+    for part in parts.dropLast do
+      p := p / part
+    return p / s!"{parts.getLastD modName}.lean"
+  let cand := buildPath projectDir
   if ← cand.pathExists then return some cand
+  let srcCand := buildPath (projectDir / "src")
+  if ← srcCand.pathExists then return some srcCand
   return none
 
 private def classVariants (classFull : String) : Array String := Id.run do
@@ -25,8 +28,22 @@ private def classVariants (classFull : String) : Array String := Id.run do
     out := out.push (String.intercalate "." (parts.drop i))
   return out
 
-private def isIdentChar (c : Char) : Bool :=
-  c.isAlphanum || c == '_' || c == '\'' || c == '.'
+/-- Extract the head class name from bracket inner text, handling both `[Class (α : Type)]`
+    and `[instName : Class α]` without being fooled by `:` inside parentheses. -/
+private def extractBracketClassHead (inner : String) : String := Id.run do
+  let chars := inner.toList.toArray
+  let mut depth : Nat := 0
+  let mut topColonIdx : Option Nat := none
+  for i in [:chars.size] do
+    let c := chars[i]!
+    if c == '(' || c == '{' || c == '[' then depth := depth + 1
+    else if (c == ')' || c == '}' || c == ']') && depth > 0 then depth := depth - 1
+    else if c == ':' && depth == 0 && topColonIdx.isNone then
+      topColonIdx := some i
+  let rhs := match topColonIdx with
+    | some idx => trimStr (String.ofList ((chars.extract (idx + 1) chars.size).toList))
+    | none => trimStr inner
+  return (rhs.splitOn " ").headD ""
 
 /-- Find the first bracketed typeclass binder `[Class ...]` inside `line` matching one of
     `variants`, returning `(startCharIdx, endCharIdxExclusive)` (including one leading space
@@ -37,7 +54,6 @@ private def findBracketBinder (line : String) (variants : Array String) : Option
   let mut i : Nat := 0
   while i < n do
     if chars[i]! == '[' then
-      -- Find matching `]` (handling nested brackets conservatively)
       let mut j := i + 1
       let mut depth : Nat := 1
       while j < n && depth > 0 do
@@ -46,12 +62,7 @@ private def findBracketBinder (line : String) (variants : Array String) : Option
         j := j + 1
       if depth == 0 then
         let inner := trimStr (String.ofList ((chars.extract (i + 1) (j - 1)).toList))
-        -- Extract head token of `[Class ...]` (also supports `[instName : Class ...]`)
-        let headCandidate :=
-          match inner.splitOn ":" with
-          | [only] => ((trimStr only).splitOn " ").headD ""
-          | _ :: rhs :: _ => ((trimStr rhs).splitOn " ").headD ""
-          | [] => ""
+        let headCandidate := extractBracketClassHead inner
         if variants.contains headCandidate then
           let removed := String.ofList ((chars.extract i j).toList)
           let startIdx := if i > 0 && chars[i - 1]! == ' ' then i - 1 else i
@@ -163,6 +174,15 @@ structure WeakenWaveScan where
   transitiveCandidates : Array (String × String × String × Array String)
   deriving ToJson, FromJson
 
+/-- Extract class name from either `[ClassName]` (anonymous instance) or `instName:ClassName` (named instance). -/
+private def extractCandidateClass (item : String) : Option String :=
+  if item.startsWith "[" && item.endsWith "]" then
+    some (dropRightStr (dropStr item 1) 1)
+  else
+    match item.splitOn ":" with
+    | [_, cls] => if cls.isEmpty then none else some cls
+    | _ => none
+
 /-- Single-wave kernel scan (runs inside a fresh subprocess via `--internal-weaken-scan`
     so updated `.olean` files after `lake build` are always loaded cleanly). -/
 unsafe def scanWaveIO (projectDir : System.FilePath) (modules : Array String)
@@ -179,8 +199,7 @@ unsafe def scanWaveIO (projectDir : System.FilePath) (modules : Array String)
       | some r => (r.declStartLine, r.declEndLine)
       | none => (none, none)
     for item in hit.unused do
-      if item.startsWith "[" && item.endsWith "]" then
-        let cls := dropRightStr (dropStr item 1) 1
+      if let some cls := extractCandidateClass item then
         cands := cands.push {
           module := hit.module
           thmName := hit.theoremName
@@ -192,8 +211,7 @@ unsafe def scanWaveIO (projectDir : System.FilePath) (modules : Array String)
   let mut transCands : Array (String × String × String × Array String) := #[]
   for hit in audit.transitiveUnusedImplicitProp do
     for e in hit.entries do
-      if e.binder.startsWith "[" && e.binder.endsWith "]" then
-        let cls := dropRightStr (dropStr e.binder 1) 1
+      if let some cls := extractCandidateClass e.binder then
         transCands := transCands.push (hit.module, hit.theoremName, cls, e.via)
 
   return {

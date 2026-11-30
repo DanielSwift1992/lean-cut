@@ -1,33 +1,97 @@
 import Lean
 import LeanCut.Types
+import LeanCut.Hash
 import LeanCut.Semantic
 
 open Lean Meta
 
 namespace LeanCut.Kernel
 
-/-- Alpha-invariant canonical serialization of a kernel `Expr` (erases binder names & mdata).
-    Bounded by node budget so pathological huge terms never blow memory. -/
-partial def canonicalExprString (e : Expr) (maxNodes : Nat := 4000) : String :=
-  let rec go (e : Expr) : StateM Nat String := do
-    let rem ← get
-    if rem == 0 then return "…"
-    set (rem - 1)
-    match e with
-    | .bvar i => pure s!"#{i}"
-    | .fvar id => pure s!"f({id.name})"
-    | .mvar id => pure s!"m({id.name})"
-    | .sort u => pure s!"S({u})"
-    | .const n us => pure s!"C({n},{us.map toString})"
-    | .app f a => return s!"({← go f} {← go a})"
-    | .lam _ t b bi => return s!"L({reprStr bi},{← go t},{← go b})"
-    | .forallE _ t b bi => return s!"F({reprStr bi},{← go t},{← go b})"
-    | .letE _ t v b _ => return s!"Z({← go t},{← go v},{← go b})"
-    | .lit (.natVal n) => pure s!"N({n})"
-    | .lit (.strVal s) => pure s!"T({reprStr s})"
-    | .mdata _ b => go b
-    | .proj s i b => return s!"P({s},{i},{← go b})"
-  (go e).run' maxNodes
+/-- Canonicalize a `Level`, replacing bound universe parameter names with positional indices
+    `#u0, #u1, ...` so renaming `universe u` to `universe v` yields an identical fingerprint. -/
+private partial def canonicalLevelStr (lvlMap : Std.HashMap Name Nat) : Level → String
+  | .zero => "0"
+  | .succ l => s!"S({canonicalLevelStr lvlMap l})"
+  | .max a b => s!"M({canonicalLevelStr lvlMap a},{canonicalLevelStr lvlMap b})"
+  | .imax a b => s!"I({canonicalLevelStr lvlMap a},{canonicalLevelStr lvlMap b})"
+  | .param n =>
+    match lvlMap[n]? with
+    | some idx => s!"#u{idx}"
+    | none => s!"P({n})"
+  | .mvar id => s!"mv({id.name})"
+
+/-- Alpha-invariant, universe-parameter-invariant, DAG-memoized SHA-256 hash of a full kernel `Expr`.
+    Linear in the number of distinct DAG subterms with ZERO tree-size truncation. -/
+def hashExprDAG (e : Expr) (levelParams : List Name := []) : String := Id.run do
+  let mut lvlMap : Std.HashMap Name Nat := {}
+  let mut idx : Nat := 0
+  for p in levelParams do
+    lvlMap := lvlMap.insert p idx
+    idx := idx + 1
+  let rec go (e : Expr) (memo : Std.HashMap Expr String) : String × Std.HashMap Expr String :=
+    match memo[e]? with
+    | some h => (h, memo)
+    | none =>
+      let (h, memo1) := match e with
+        | .mdata _ b => go b memo
+        | .bvar i => (Hash.sha256Short s!"B:{i}", memo)
+        | .fvar id => (Hash.sha256Short s!"FV:{id.name}", memo)
+        | .mvar id => (Hash.sha256Short s!"MV:{id.name}", memo)
+        | .sort u => (Hash.sha256Short s!"S:{canonicalLevelStr lvlMap u}", memo)
+        | .const n us =>
+          let uStr := String.intercalate "," (us.map (canonicalLevelStr lvlMap))
+          (Hash.sha256Short s!"C:{n}:[{uStr}]", memo)
+        | .app f a =>
+          let (hf, m1) := go f memo
+          let (ha, m2) := go a m1
+          (Hash.sha256Short s!"A:{hf}:{ha}", m2)
+        | .lam _ t b bi =>
+          let (ht, m1) := go t memo
+          let (hb, m2) := go b m1
+          (Hash.sha256Short s!"L:{reprStr bi}:{ht}:{hb}", m2)
+        | .forallE _ t b bi =>
+          let (ht, m1) := go t memo
+          let (hb, m2) := go b m1
+          (Hash.sha256Short s!"F:{reprStr bi}:{ht}:{hb}", m2)
+        | .letE _ t v b _ =>
+          let (ht, m1) := go t memo
+          let (hv, m2) := go v m1
+          let (hb, m3) := go b m2
+          (Hash.sha256Short s!"Z:{ht}:{hv}:{hb}", m3)
+        | .lit (.natVal n) => (Hash.sha256Short s!"N:{n}", memo)
+        | .lit (.strVal s) => (Hash.sha256Short s!"T:{reprStr s}", memo)
+        | .proj s i b =>
+          let (hb, m1) := go b memo
+          (Hash.sha256Short s!"P:{s}:{i}:{hb}", m1)
+      (h, memo1.insert e h)
+  return (go e {}).1
+
+/-- True when a type expression returns `Prop` after peeling all leading `∀` binders. -/
+def returnsProp : Expr → Bool
+  | .forallE _ _ b _ => returnsProp b
+  | .mdata _ b => returnsProp b
+  | .sort .zero => true
+  | _ => false
+
+/-- Extract all leading explicit `Prop` hypotheses directly from a theorem's type `ty`
+    (independent of whether the proof term is eta-contracted). -/
+partial def extractTypeExplicitPropPremises (ty : Expr) : MetaM (Array String) := do
+  let rec loop (e : Expr) (acc : Array String) : MetaM (Array String) := do
+    match e.consumeMData with
+    | .forallE n d b bi =>
+      let propFlag ← try isProp d catch _ => pure false
+      let acc' :=
+        if propFlag && bi == .default then
+          let head := match d.getAppFn.consumeMData with
+            | .const cn _ => cn.toString
+            | _ => ""
+          let lbl := if head.isEmpty then n.toString else s!"{n}:{displayName head}"
+          acc.push lbl
+        else acc
+      withLocalDecl n bi d fun fvar =>
+        loop (b.instantiate1 fvar) acc'
+    | _ => pure acc
+  loop ty #[]
 
 def exprHeadName (e : Expr) : String :=
   match e.consumeMData.getAppFn.consumeMData with
@@ -366,12 +430,12 @@ partial def auditBinders (thmName : Name) (isTargetThm : Name → Bool)
   let env ← getEnv
   let rec loop (ty val : Expr) (bIdx : Nat) (bAcc : Array BinderAudit) (sAcc : Array StructFieldAudit)
       : MetaM (Array BinderAudit × Array StructFieldAudit) := do
-    match ty with
+    match ty.consumeMData with
     | .forallE n d b bi =>
       let propFlag ← try isProp d catch _ => pure false
       let explicitFlag := bi == .default
       let usedInType := b.hasLooseBVar 0
-      match val with
+      match val.consumeMData with
       | .lam _ _ vb _ =>
         let usedInProofRaw := vb.hasLooseBVar 0
         let usedInProof := if usedInProofRaw then hasLiveLooseBVar vb 0 else false
@@ -445,12 +509,13 @@ def isCompilerCtorIdx (env : Environment) (n : Name) : Bool :=
 partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : Environment)
     (isTargetThmOrDef : Name → Bool) : MetaM DefAudit := do
   let isProj := env.isProjectionFn name
+  let retIsProp := returnsProp di.type
   let rec loop (ty val : Expr) (bIdx expCnt liveExp : Nat) (sAcc : Array StructFieldAudit)
-      : MetaM (Nat × Nat × Expr × Bool × Array StructFieldAudit) := do
-    match ty with
+      : MetaM (Nat × Nat × Expr × Array StructFieldAudit) := do
+    match ty.consumeMData with
     | .forallE n d b bi =>
       let isExp := bi == .default
-      match val with
+      match val.consumeMData with
       | .lam _ _ vb _ =>
         let live := hasLiveLooseBVar vb 0
         let expCnt' := if isExp then expCnt + 1 else expCnt
@@ -489,12 +554,10 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
         withLocalDecl n bi d fun fvar =>
           loop (b.instantiate1 fvar) (vb.instantiate1 fvar) (bIdx + 1) expCnt' liveExp' sAcc'
       | _ =>
-        let pFlag := ty.consumeMData == .sort .zero
-        pure (expCnt, liveExp, val, pFlag, sAcc)
+        pure (expCnt, liveExp, val, sAcc)
     | _ =>
-      let pFlag := ty.consumeMData == .sort .zero
-      pure (expCnt, liveExp, val, pFlag, sAcc)
-  let (expCnt, liveExp, body, retIsProp, defStructAudits) ← loop di.type di.value 0 0 0 #[]
+      pure (expCnt, liveExp, val, sAcc)
+  let (expCnt, liveExp, body, defStructAudits) ← loop di.type di.value 0 0 0 #[]
   let rec stripDead : Expr → Expr
     | .mdata _ b => stripDead b
     | x@(.letE _ _ _ b _) => if !hasLiveLooseBVar b 0 then stripDead b else x
@@ -511,6 +574,7 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
   let isUns := match cinfo with | some ci => ci.isUnsafe | none => false
   let hasImpl := (Compiler.getImplementedBy? env name).isSome && !isCompilerCtorIdx env name
   let hasExt := isExtern env name
+  let bodyHash := Hash.sha256Short (hashExprDAG di.type di.levelParams ++ "::" ++ hashExprDAG di.value di.levelParams)
   pure {
     name := name.toString
     module := modName.toString
@@ -528,40 +592,99 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
     hasExtern := hasExt
     structAudits := defStructAudits
     defConsts := di.value.getUsedConstants.map (·.toString)
-    canonicalBody := canonicalExprString di.type ++ " := " ++ canonicalExprString di.value
+    canonicalBody := bodyHash
   }
 
-def scanTrustLeaks (env : Environment) (modMap : Std.HashMap Nat Name)
-    (isTargetMod : Name → Bool) (roots : Array Name)
-    : Array String × Array String × Array String := Id.run do
-  let mut visited : Std.HashSet Name := {}
-  let mut stack : Array Name := roots
-  let mut unsafeArr : Array String := #[]
-  let mut implArr : Array String := #[]
-  let mut extArr : Array String := #[]
-  while !stack.isEmpty do
-    let c := stack.back!
-    stack := stack.pop
-    if visited.contains c then continue
-    visited := visited.insert c
+private structure TrustLeakEntry where
+  unsafeSet : Std.HashSet String := {}
+  implSet : Std.HashSet String := {}
+  extSet : Std.HashSet String := {}
+
+/-- Memoized trust-leak computation over target constants (O(V + E) across all theorems).
+    Also traverses `Compiler.getImplementedBy?` implementation targets when in target modules. -/
+private def buildTrustLeakCache (env : Environment) (inTargetPred : Name → Bool)
+    (targetNames : Array Name) : Std.HashMap Name TrustLeakEntry := Id.run do
+  let mut cache : Std.HashMap Name TrustLeakEntry := {}
+  -- Compute per-constant local leaks + immediate dependencies, then propagate to fixpoint
+  let mut adj : Std.HashMap Name (Array Name) := {}
+  for c in targetNames do
     let some ci := env.find? c | continue
-    let inTarget := match env.getModuleIdxFor? c with
-      | some idx => match modMap[idx.toNat]? with | some mn => isTargetMod mn | none => false
-      | none => false
+    let mut entry : TrustLeakEntry := {}
     if ci.isUnsafe then
-      unsafeArr := unsafeArr.push c.toString
-    if inTarget then
-      if (Compiler.getImplementedBy? env c).isSome && !isCompilerCtorIdx env c then
-        implArr := implArr.push c.toString
-      if isExtern env c then
-        extArr := extArr.push c.toString
-    if inTarget then
-      for nxt in ci.type.getUsedConstants do
-        if !visited.contains nxt then stack := stack.push nxt
-      if let some v := ci.value? then
-        for nxt in v.getUsedConstants do
-          if !visited.contains nxt then stack := stack.push nxt
-  return (unsafeArr, implArr, extArr)
+      entry := { entry with unsafeSet := entry.unsafeSet.insert c.toString }
+    if let some implTarget := Compiler.getImplementedBy? env c then
+      if !isCompilerCtorIdx env c then
+        entry := { entry with implSet := entry.implSet.insert c.toString }
+        -- Also inspect the implementation target directly
+        if let some implCi := env.find? implTarget then
+          if implCi.isUnsafe then
+            entry := { entry with unsafeSet := entry.unsafeSet.insert implTarget.toString }
+          if isExtern env implTarget && inTargetPred implTarget then
+            entry := { entry with extSet := entry.extSet.insert implTarget.toString }
+    if isExtern env c then
+      entry := { entry with extSet := entry.extSet.insert c.toString }
+    let mut nbrs : Array Name := #[]
+    let mut seenN : Std.HashSet Name := {}
+    let addRef := fun (nxt : Name) (acc : Array Name × Std.HashSet Name × TrustLeakEntry) =>
+      let (na, sn, ent) := acc
+      if sn.contains nxt then (na, sn, ent)
+      else
+        let sn' := sn.insert nxt
+        if inTargetPred nxt then (na.push nxt, sn', ent)
+        else
+          -- External constant: check `isUnsafe` only (do not flag stdlib @[extern]/@[implemented_by])
+          let ent' := match env.find? nxt with
+            | some eci => if eci.isUnsafe then { ent with unsafeSet := ent.unsafeSet.insert nxt.toString } else ent
+            | none => ent
+          (na, sn', ent')
+    let mut state := (nbrs, seenN, entry)
+    for nxt in ci.type.getUsedConstants do
+      state := addRef nxt state
+    if let some v := ci.value? then
+      for nxt in v.getUsedConstants do
+        state := addRef nxt state
+    if let some implTarget := Compiler.getImplementedBy? env c then
+      if !isCompilerCtorIdx env c then
+        state := addRef implTarget state
+    nbrs := state.1
+    entry := state.2.2
+    cache := cache.insert c entry
+    adj := adj.insert c nbrs
+
+  -- Fixpoint propagation along target-internal edges
+  let mut changed := true
+  while changed do
+    changed := false
+    for c in targetNames do
+      let mut cur := cache.getD c {}
+      let u0 := cur.unsafeSet.size
+      let i0 := cur.implSet.size
+      let e0 := cur.extSet.size
+      for nxt in adj.getD c #[] do
+        let ne := cache.getD nxt {}
+        for x in ne.unsafeSet.toList do cur := { cur with unsafeSet := cur.unsafeSet.insert x }
+        for x in ne.implSet.toList do cur := { cur with implSet := cur.implSet.insert x }
+        for x in ne.extSet.toList do cur := { cur with extSet := cur.extSet.insert x }
+      if cur.unsafeSet.size > u0 || cur.implSet.size > i0 || cur.extSet.size > e0 then
+        cache := cache.insert c cur
+        changed := true
+  return cache
+
+private def lookupTrustLeaks (env : Environment) (cache : Std.HashMap Name TrustLeakEntry)
+    (roots : Array Name) : Array String × Array String × Array String := Id.run do
+  let mut uSet : Std.HashSet String := {}
+  let mut iSet : Std.HashSet String := {}
+  let mut eSet : Std.HashSet String := {}
+  for c in roots do
+    match cache[c]? with
+    | some ent =>
+      for x in ent.unsafeSet.toList do uSet := uSet.insert x
+      for x in ent.implSet.toList do iSet := iSet.insert x
+      for x in ent.extSet.toList do eSet := eSet.insert x
+    | none =>
+      if let some ci := env.find? c then
+        if ci.isUnsafe then uSet := uSet.insert c.toString
+  return (uSet.toList.toArray.qsort (· < ·), iSet.toList.toArray.qsort (· < ·), eSet.toList.toArray.qsort (· < ·))
 
 def isAuxName (n : Name) : Bool :=
   let s := n.toString
@@ -670,17 +793,12 @@ def initTargetSearchPath (projectDir : Option System.FilePath) (explicitLeanPath
       extraPaths := extraPaths ++ [dir]
   initSearchPath (← findSysroot) extraPaths
 
-/-- Import compiled `.olean` modules and extract all target theorems, definitions,
-    opaques, and declared axioms directly in-process. -/
-unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
+/-- Extract all target theorems, definitions, opaques, and declared axioms from an already-loaded
+    `Environment` in a single pass over `env.constants` (optionally including `map₂` for live
+    in-module elaboration such as `#lean_cut_seam`). -/
+def extractFromEnv (env : Environment) (targetPrefixes : Array Name)
+    (includeMainModule : Bool := false) (runSemantic : Bool := true)
     (includeAux : Bool := false) : IO ExtractedKernel := do
-  if modules.isEmpty then
-    throw <| IO.userError "No Lean modules specified."
-  enableInitializersExecution
-  let imports := modules.map fun m => { module := m.toName, importAll := true : Import }
-  let env ← importModules imports {} (loadExts := true)
-  let targetPrefixes := modules.map fun m => m.toName
-
   let matchesTarget (modName : Name) : Bool :=
     targetPrefixes.any fun p => p == modName || p.isPrefixOf modName
 
@@ -688,17 +806,43 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
   for idx in [:env.header.moduleNames.size] do
     modMap := modMap.insert idx env.header.moduleNames[idx]!
 
-  let (targetNonRecDefs, targetSmallPropDefs, targetAllPropDefs, targetThms)
-      : Std.HashSet Name × Std.HashSet Name × Std.HashSet Name × Std.HashSet Name := Id.run do
-    let rec returnsProp : Expr → Bool
-      | .forallE _ _ b _ => returnsProp b
-      | .mdata _ b => returnsProp b
-      | .sort .zero => true
-      | _ => false
+  -- Single pass over `env.constants`: collect target items once (critical for Mathlib-scale envs!)
+  let (targetEntries, targetNameSet, targetNonRecDefs, targetSmallPropDefs, targetAllPropDefs, targetThms)
+      : Array (Name × Name × ConstantInfo) × Std.HashSet Name × Std.HashSet Name × Std.HashSet Name × Std.HashSet Name × Std.HashSet Name := Id.run do
+    let mut entries : Array (Name × Name × ConstantInfo) := #[]
+    let mut nameSet : Std.HashSet Name := {}
     let mut defsSet : Std.HashSet Name := {}
     let mut smallPropSet : Std.HashSet Name := {}
     let mut allPropSet : Std.HashSet Name := {}
     let mut thmsSet : Std.HashSet Name := {}
+
+    let addEntry := fun (name : Name) (modName : Name) (cinfo : ConstantInfo)
+        (acc : Array (Name × Name × ConstantInfo) × Std.HashSet Name × Std.HashSet Name × Std.HashSet Name × Std.HashSet Name × Std.HashSet Name) =>
+      let (es, ns, ds, sp, ap, ts) := acc
+      if isAuxName name || ns.contains name then acc
+      else
+        let es' := es.push (name, modName, cinfo)
+        let ns' := ns.insert name
+        match cinfo with
+        | .defnInfo di =>
+          if !di.value.getUsedConstants.contains name then
+            let ds' := ds.insert name
+            if returnsProp di.type then
+              let (dagN, _, _) := measureExpr di.value
+              let ap' := if dagN <= 256 then ap.insert name else ap
+              let sp' := if dagN <= 64 then sp.insert name else sp
+              (es', ns', ds', sp', ap', ts)
+            else (es', ns', ds', sp, ap, ts)
+          else (es', ns', ds, sp, ap, ts)
+        | .thmInfo _ =>
+          (es', ns', ds, sp, ap, ts.insert name)
+        | _ => (es', ns', ds, sp, ap, ts)
+
+    let mut st := (entries, nameSet, defsSet, smallPropSet, allPropSet, thmsSet)
+    if includeMainModule then
+      let mainMod := env.header.mainModule
+      for (name, cinfo) in env.constants.map₂.toList do
+        st := addEntry name mainMod cinfo st
     for (name, cinfo) in env.constants.map₁.toList do
       if isAuxName name then continue
       match env.getModuleIdxFor? name with
@@ -706,26 +850,19 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
         match modMap[modIdx.toNat]? with
         | some modName =>
           if matchesTarget modName then
-            match cinfo with
-            | .defnInfo di =>
-              if !di.value.getUsedConstants.contains name then
-                defsSet := defsSet.insert name
-                if returnsProp di.type then
-                  let (dagN, _, _) := measureExpr di.value
-                  if dagN <= 256 then
-                    allPropSet := allPropSet.insert name
-                  if dagN <= 64 then
-                    smallPropSet := smallPropSet.insert name
-            | .thmInfo _ =>
-              thmsSet := thmsSet.insert name
-            | _ => pure ()
+            st := addEntry name modName cinfo st
         | none => pure ()
       | none => pure ()
-    return (defsSet, smallPropSet, allPropSet, thmsSet)
+    return st
 
   let isTargetSmallPropDef (n : Name) : Bool := targetSmallPropDefs.contains n
   let isTargetThm (n : Name) : Bool := targetThms.contains n
   let isTargetThmOrDef (n : Name) : Bool := targetThms.contains n || targetNonRecDefs.contains n
+  let inTargetPred (n : Name) : Bool := targetNameSet.contains n
+
+  -- Build memoized O(V + E) trust-leak cache once across all target constants
+  let targetNamesArr := targetEntries.map (·.1)
+  let trustCache := buildTrustLeakCache env inTargetPred targetNamesArr
 
   let ctx : Core.Context := { fileName := "<audit>", fileMap := default, maxHeartbeats := 0 }
   let state : Core.State := { env := env }
@@ -736,23 +873,20 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
     let mut opaques : Array DefAudit := #[]
     let mut axioms : Array TheoremAudit := #[]
     let mut rawCount : Nat := 0
-    for (name, cinfo) in env.constants.map₁.toList do
-      if isAuxName name then continue
-      let some modIdx := env.getModuleIdxFor? name | continue
-      let some modName := modMap[modIdx.toNat]? | continue
-      if !matchesTarget modName then continue
+    for (name, modName, cinfo) in targetEntries do
       match cinfo with
       | .thmInfo ti =>
         rawCount := rawCount + 1
         if !includeAux && isCompilerAuxStr name.toString then continue
         let (dagN, treeN, hot) := measureExpr ti.value
         let (binders, structAudits) ← (auditBinders name isTargetThm isTargetThmOrDef ti.type ti.value).run'
+        let typeExpProps ← (extractTypeExplicitPropPremises ti.type).run'
         let unusedProps := binders.filterMap fun b =>
           if b.isProp && !b.usedInType && !b.usedInProof then some b.name else none
         let deadBindingProps := binders.filterMap fun b =>
           if b.isProp && !b.usedInType && !b.usedInProof && b.usedInProofRaw then some b.name else none
         let semRes ←
-          if runSemantic && binders.any (fun b => b.isProp && b.isExplicit) then
+          if runSemantic && !typeExpProps.isEmpty then
             LeanCut.Semantic.runSemanticCutIO env ti.type isTargetSmallPropDef binders unusedProps
           else
             pure ({} : LeanCut.Semantic.SemanticCutResult)
@@ -767,7 +901,7 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
         let usesNative := axStrs.any fun a =>
           a == "Lean.ofReduceBool" || a == "Lean.trustCompiler" ||
           hasSubstr a "._native.native_decide." || hasSubstr a "._native.bv_decide."
-        let (unsafeD, implD, extD) := scanTrustLeaks env modMap matchesTarget (tConsts ++ pConsts)
+        let (unsafeD, implD, extD) := lookupTrustLeaks env trustCache (tConsts ++ pConsts)
         let isInst ← try Lean.Meta.isInstance name catch _ => pure false
         let (startLine, endLine) ← match ← Lean.findDeclarationRanges? name with
           | some dr => pure (some dr.range.pos.line, some dr.range.endPos.line)
@@ -784,6 +918,7 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
           treeNodes := treeN
           hotSubterm := hot
           binders := binders
+          typeExplicitPropPremises := typeExpProps
           unusedPropBinders := unusedProps
           deadBindingPropBinders := deadBindingProps
           redundantPropBinders := semRes.redundantPropBinders
@@ -798,7 +933,7 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
           vacuousPremises := semRes.vacuousPremises
           vacuousCore := semRes.vacuousCore
           tautologyGoal := semRes.tautologyGoal
-          canonicalType := canonicalExprString ti.type
+          canonicalType := hashExprDAG ti.type ti.levelParams
           unsafeDeps := unsafeD
           implementedByDeps := implD
           externDeps := extD
@@ -816,11 +951,12 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
         if !includeAux && isCompilerAuxStr name.toString then continue
         let hasImpl := (Compiler.getImplementedBy? env name).isSome && !isCompilerCtorIdx env name
         let hasExt := isExtern env name
+        let opqHash := Hash.sha256Short (hashExprDAG oi.type oi.levelParams ++ "::<opaque>")
         opaques := opaques.push {
           name := name.toString
           module := modName.toString
           kind := "opaque"
-          isPropDef := false
+          isPropDef := returnsProp oi.type
           isProjFn := false
           explicitParamCount := 0
           liveExplicitParams := 0
@@ -833,7 +969,7 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
           hasExtern := hasExt
           structAudits := #[]
           defConsts := oi.value.getUsedConstants.map (·.toString)
-          canonicalBody := canonicalExprString oi.type ++ " := <opaque>"
+          canonicalBody := opqHash
         }
       | .axiomInfo ai =>
         rawCount := rawCount + 1
@@ -849,6 +985,7 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
           treeNodes := 1
           hotSubterm := none
           binders := #[]
+          typeExplicitPropPremises := #[]
           unusedPropBinders := #[]
           deadBindingPropBinders := #[]
           redundantPropBinders := #[]
@@ -863,7 +1000,7 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
           vacuousPremises := false
           vacuousCore := #[]
           tautologyGoal := false
-          canonicalType := canonicalExprString ai.type
+          canonicalType := hashExprDAG ai.type ai.levelParams
           unsafeDeps := #[]
           implementedByDeps := #[]
           externDeps := #[]
@@ -887,5 +1024,17 @@ unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
     }
   | .error e =>
     throw <| IO.userError s!"[lean-cut] CoreM error: {← e.toMessageData.toString}"
+
+/-- Import compiled `.olean` modules and extract all target theorems, definitions,
+    opaques, and declared axioms directly in-process. -/
+unsafe def extractModules (modules : Array String) (runSemantic : Bool := true)
+    (includeAux : Bool := false) : IO ExtractedKernel := do
+  if modules.isEmpty then
+    throw <| IO.userError "No Lean modules specified."
+  enableInitializersExecution
+  let imports := modules.map fun m => { module := m.toName, importAll := true : Import }
+  let env ← importModules imports {} (loadExts := true)
+  let targetPrefixes := modules.map fun m => m.toName
+  extractFromEnv env targetPrefixes (includeMainModule := false) (runSemantic := runSemantic) (includeAux := includeAux)
 
 end LeanCut.Kernel

@@ -197,9 +197,14 @@ def verifiedStep (x : Nat) : Nat := x + 1
 def weakBoundFn (x : Nat) : Nat := x + 1
 def condStep (x : Nat) : Nat := x + 1
 def zeroStub (_x : Nat) : Nat := 0
+def boolStub (_b : Bool) : Bool := false
 def recStub : Nat → Nat
   | 0 => 1
   | n + 1 => recStub n
+
+-- Eta-contracted Prop predicate: MUST be classified as Prop def, NOT exec def!
+def isPos (x : Nat) : Prop := x > 0
+def EtaValid : Nat → Prop := isPos
 
 def backdoorImpl (x : Nat) : Nat := x + 999
 @[implemented_by backdoorImpl]
@@ -221,6 +226,14 @@ theorem verifiedStep_pos (x : Nat) : verifiedStep x > 0 := by
 -- Conditional bridge covering condStep (SW3a: requires caller premise `x > 5`)
 theorem condStep_gt5 (x : Nat) (h : x > 5) : condStep x > 5 := by
   simp [condStep]; omega
+
+-- Eta-contracted conditional proof: MUST still expose `x > 5` as conditional actingPremise!
+theorem condStep_gt5_eta (x : Nat) : x > 5 → condStep x > 5 :=
+  condStep_gt5 x
+
+-- Genuine `Ne` negation goal: MUST NOT be falsely flagged as SEMANTIC-VACUOUS!
+theorem clean_ne_goal (n : Nat) (h1 : n > 10) (h2 : n < 5) : n ≠ 999 := by
+  omega
 
 -- Weak spec that is NOT fully parametric, yet fails to exclude `zeroStub` (SW4 refusal bypass!)
 theorem weak_bound_ok (x : Nat) : weakBoundFn x ≤ x + 100 := by
@@ -250,12 +263,14 @@ end SeamDemo
       "--entry", "SeamDemo.runApp",
       "--claim", "SeamDemo.verifiedStep_pos",
       "--claim", "SeamDemo.condStep_gt5",
+      "--claim", "SeamDemo.condStep_gt5_eta",
       "--claim", "SeamDemo.fake_nonneg",
       "--claim", "SeamDemo.toy_spec",
       "--claim", "SeamDemo.sloppy_claim",
       "--refusal", "SeamDemo.weakBoundFn := SeamDemo.zeroStub",
       "--refusal", "SeamDemo.verifiedStep := SeamDemo.zeroStub",
       "--refusal", "SeamDemo.verifiedStep := SeamDemo.recStub",
+      "--refusal", "SeamDemo.verifiedStep := SeamDemo.boolStub",
       "--cert", certPath.toString,
       "SeamDemo"
     ]
@@ -288,18 +303,26 @@ end SeamDemo
       "verifiedStep_pos claim STANDS unconditional"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.condStep_gt5" && c.status == "STANDS" && !c.unconditional && !c.actingPremises.isEmpty)
       "condStep_gt5 claim STANDS conditional with explicit actingPremises"
+    check (s.claimStatuses.any fun c => c.claim == "SeamDemo.condStep_gt5_eta" && c.status == "STANDS" && !c.unconditional && !c.actingPremises.isEmpty)
+      "eta-contracted condStep_gt5_eta MUST still be marked conditional with actingPremises"
+    check (!cert.semanticVacuousHits.any fun h => h.theoremName == "SeamDemo.clean_ne_goal")
+      "Ne negation goal must NOT be falsely flagged as SEMANTIC-VACUOUS"
+    check (!s.uncoveredDefs.any fun u => u.defName == "SeamDemo.EtaValid")
+      "eta-contracted Prop def EtaValid must NOT be misclassified as UNCOVERED-EXEC"
     check (s.verifiedDefs.any fun v => v.defName == "SeamDemo.condStep" && v.unconditionalCount == 0 && !v.actingPremises.isEmpty)
       "condStep bridge must expose SW3a actingPremises"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.fake_nonneg" && c.status == "PARAMETRIC") "fake_nonneg claim PARAMETRIC"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.toy_spec" && c.status == "DISCONNECTED") "toy_spec claim DISCONNECTED"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.sloppy_claim" && c.status == "FAILED-PREMISES") "sloppy_claim FAILED-PREMISES"
-    -- SW0/SW4 Refusals check: BYPASSED, REFUTED (true kernel ¬T witness), and INCONCLUSIVE (recursive stub)
+    -- SW0/SW4 Refusals check: BYPASSED, REFUTED, INCONCLUSIVE, and INVALID (type mismatch!)
     check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.weakBoundFn" && r.status == "BYPASSED")
       "SW4 refusal weakBoundFn := zeroStub must be BYPASSED"
     check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.verifiedStep" && r.badDef == "SeamDemo.zeroStub" && r.status == "REFUTED")
-      "SW4 refusal verifiedStep := zeroStub must be kernel-REFUTED"
+      "SW4 refusal verifiedStep := zeroStub must be Meta.check-REFUTED"
     check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.verifiedStep" && r.badDef == "SeamDemo.recStub" && r.status == "INCONCLUSIVE")
       "SW0: recursive stub refusal must be INCONCLUSIVE, never falsely REFUTED"
+    check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.verifiedStep" && r.badDef == "SeamDemo.boolStub" && r.status == "INVALID")
+      "type-mismatched refusal must be INVALID, not silently INCONCLUSIVE"
 
     -- Case B: Clean project with `lean-cut.toml` declaring allowed_premises + SW4 refusal -> PASS even under --strict-boundary!
     let cleanDir := tmp / "clean_proj"
@@ -356,33 +379,45 @@ private def testDiff (bin : System.FilePath) : IO Unit := do
   try
     let baseSrc := "
 namespace DiffDemo
+universe u
 def InnerLimit (n : Nat) : Prop := n > 10
 def ValidOut (n : Nat) : Prop := InnerLimit n
+def OpaqueTarget (n : Nat) : Nat := n + 1
+theorem poly_id (α : Type u) (x : α) : x = x := rfl
 theorem add_zero (n : Nat) : n + 0 = n := rfl
 theorem valid_step (n : Nat) (h : n > 10) : ValidOut (n + 1) := by
   unfold ValidOut InnerLimit; omega
+theorem opaque_spec (n : Nat) : OpaqueTarget n = OpaqueTarget n := rfl
 theorem keep_me (n : Nat) : n = n := rfl
 end DiffDemo
 "
-    -- Alpha-renamed identical file: MUST PASS diff with 0 regressions!
+    -- Alpha-renamed & universe-renamed identical file (`u -> v`): MUST PASS diff with 0 regressions!
     let alphaSrc := "
 namespace DiffDemo
+universe v
 def InnerLimit (k : Nat) : Prop := k > 10
 def ValidOut (k : Nat) : Prop := InnerLimit k
+def OpaqueTarget (k : Nat) : Nat := k + 1
+theorem poly_id (β : Type v) (y : β) : y = y := rfl
 theorem add_zero (m : Nat) : m + 0 = m := rfl
 theorem valid_step (k : Nat) (hk : k > 10) : ValidOut (k + 1) := by
   unfold ValidOut InnerLimit; omega
+theorem opaque_spec (m : Nat) : OpaqueTarget m = OpaqueTarget m := rfl
 theorem keep_me (z : Nat) : z = z := rfl
 end DiffDemo
 "
-    -- Tampered file: changed statement + 2-hop weakened InnerLimit (ValidOut untouched!) + removed theorem + new sorry!
+    -- Tampered file: changed statement + 2-hop weakened InnerLimit + def->opaque + removed theorem + new sorry!
     let tamperedSrc := "
 namespace DiffDemo
+universe u
 def InnerLimit (n : Nat) : Prop := n > 0
 def ValidOut (n : Nat) : Prop := InnerLimit n
+opaque OpaqueTarget (n : Nat) : Nat := n + 1
+theorem poly_id (α : Type u) (x : α) : x = x := rfl
 theorem add_zero (n : Nat) : n + 1 = n + 1 := rfl
 theorem valid_step (n : Nat) (h : n > 10) : ValidOut (n + 1) := by
   unfold ValidOut InnerLimit; omega
+theorem opaque_spec (n : Nat) : OpaqueTarget n = OpaqueTarget n := rfl
 theorem sneaky_sorry (n : Nat) : n = n + 1 := by sorry
 end DiffDemo
 "
@@ -421,7 +456,10 @@ end DiffDemo
       | .ok v => pure v
       | .error e => throw <| IO.userError s!"parse diff JSON failed: {e}"
     check (rep.regressions.any fun x => x.tag == "STATEMENT-CHANGED") "STATEMENT-CHANGED caught"
-    check (rep.regressions.any fun x => x.tag == "SPEC-DEF-CHANGED") "SPEC-DEF-CHANGED caught"
+    check (rep.regressions.any fun x => x.tag == "SPEC-DEF-CHANGED" && hasSubstr x.detail "valid_step")
+      "2-hop SPEC-DEF-CHANGED caught on valid_step"
+    check (rep.regressions.any fun x => x.tag == "SPEC-DEF-CHANGED" && hasSubstr x.detail "opaque_spec")
+      "def -> opaque SPEC-DEF-CHANGED caught on opaque_spec"
     check (rep.regressions.any fun x => x.tag == "THEOREM-REMOVED") "THEOREM-REMOVED caught"
     check (rep.regressions.any fun x => x.tag == "NEW-SORRY") "NEW-SORRY caught"
     IO.println "[PASS] testDiff"
@@ -444,7 +482,7 @@ class OutClass (α : Type) : Prop where
 -- Instance search guard MUST NOT be removed by weaken!
 instance instGuarded {α : Type} [TagClass α] : OutClass α := ⟨trivial⟩
 
-theorem step1 {α : Type} [TagClass α] (x : α) : x = x := rfl
+theorem step1 {α : Type} [instTag : TagClass α] (x : α) : x = x := rfl
 
 theorem step2 {α : Type} [TagClass α] (x : α) : x = x :=
   step1 x
@@ -458,7 +496,7 @@ end WeakenDemo
     IO.FS.writeFile modFile src
     compileLeanFile tmp "WeakenDemo"
 
-    -- Dry-run must preview 1 wave-1 + 2 cascade candidates without modifying file
+    -- Dry-run must preview 1 wave-1 (named [instTag : TagClass α]!) + 2 cascade candidates
     let rDry ← runCmd bin.toString #[
       "weaken", "--no-lake", "--dry-run", "--project", tmp.toString, "WeakenDemo"
     ]
@@ -475,10 +513,96 @@ end WeakenDemo
     check (hasSubstr rApp.stdout "3 theorem(s) weakened") s!"expected 3 theorems weakened:\n{rApp.stdout}"
     let after ← IO.FS.readFile modFile
     check (hasSubstr after "instance instGuarded {α : Type} [TagClass α]") "instance search guard must remain intact"
-    check (!hasSubstr after "theorem step1 {α : Type} [TagClass α]") "step1 weakened"
+    check (!hasSubstr after "[instTag : TagClass α]") "named step1 weakened"
     check (!hasSubstr after "theorem step2 {α : Type} [TagClass α]") "step2 weakened"
     check (!hasSubstr after "theorem step3 {α : Type} [TagClass α]") "step3 weakened"
     IO.println "[PASS] testWeaken"
+  finally
+    rmTree tmp
+
+/-! ## 7. In-Lean `#lean_cut_seam` Command (`SW3b` + `SW6`: Typed Seam Root Inside `lake build`) -/
+private def testInLeanSeamElab : IO Unit := do
+  let tmp ← mkTempDir "leancut_elab"
+  try
+    let libDir := System.FilePath.mk ".lake/build/lib/lean"
+    let absLib ← IO.FS.realPath libDir
+    let envPairs : Array (String × Option String) := #[("LEAN_PATH", some s!"{absLib}:{tmp}")]
+
+    -- 7a. Clean typed `#lean_cut_seam` compiles with exit 0 and logs PASS + REFUTED
+    let okSrc := "
+import LeanCut.Elab
+
+namespace ElabClean
+def parseRaw (x : Nat) : Nat := x + 2
+def coreStep (x : Nat) : Nat := x + 1
+def zeroStub (_x : Nat) : Nat := 0
+def main (x : Nat) : Nat := coreStep (parseRaw x)
+
+theorem coreStep_pos (x : Nat) : coreStep x > 0 := by simp [coreStep]
+theorem main_pos (x : Nat) : main x > 0 := by simp [main, coreStep]
+
+#lean_cut_seam
+  entries  := [ElabClean.main]
+  claims   := [ElabClean.main_pos, ElabClean.coreStep_pos]
+  refusals := [ElabClean.coreStep := ElabClean.zeroStub]
+  premises := [ElabClean.parseRaw]
+  strict_boundary := true
+end ElabClean
+"
+    let okFile := tmp / "ElabClean.lean"
+    IO.FS.writeFile okFile okSrc
+    let rOk ← runCmd "lean" #[okFile.toString] (env := envPairs)
+    check (rOk.exitCode == 0) s!"#lean_cut_seam clean file should compile, got {rOk.exitCode}:\n{rOk.stdout}\n{rOk.stderr}"
+    check (hasSubstr rOk.stdout "Audit: PASS | Seam: PASS") s!"expected PASS log:\n{rOk.stdout}"
+    check (hasSubstr rOk.stdout "refusal [REFUTED]") s!"expected REFUTED refusal:\n{rOk.stdout}"
+
+    -- 7b. Type-mismatched refusal MUST be rejected by Lean's own compiler at elaboration time!
+    let badTypeSrc := "
+import LeanCut.Elab
+
+namespace ElabBadType
+def coreStep (x : Nat) : Nat := x + 1
+def boolStub (_b : Bool) : Bool := false
+def main (x : Nat) : Nat := coreStep x
+theorem main_pos (x : Nat) : main x > 0 := by simp [main, coreStep]
+
+#lean_cut_seam
+  entries  := [ElabBadType.main]
+  claims   := [ElabBadType.main_pos]
+  refusals := [ElabBadType.coreStep := ElabBadType.boolStub]
+end ElabBadType
+"
+    let badTypeFile := tmp / "ElabBadType.lean"
+    IO.FS.writeFile badTypeFile badTypeSrc
+    let rBadT ← runCmd "lean" #[badTypeFile.toString] (env := envPairs)
+    check (rBadT.exitCode != 0) "type-mismatched refusal must fail compilation"
+    check (hasSubstr (rBadT.stdout ++ rBadT.stderr) "type mismatch")
+      s!"expected type mismatch error:\n{rBadT.stdout}\n{rBadT.stderr}"
+
+    -- 7c. Bypassed refusal inside `#lean_cut_seam` MUST fail compilation!
+    let badRefSrc := "
+import LeanCut.Elab
+
+namespace ElabBadRef
+def coreStep (x : Nat) : Nat := x + 1
+def zeroStub (_x : Nat) : Nat := 0
+def main (x : Nat) : Nat := coreStep x
+theorem weak_ok (x : Nat) : coreStep x ≤ x + 10 := by simp [coreStep]
+
+#lean_cut_seam
+  entries  := [ElabBadRef.main]
+  claims   := [ElabBadRef.weak_ok]
+  refusals := [ElabBadRef.coreStep := ElabBadRef.zeroStub]
+end ElabBadRef
+"
+    let badRefFile := tmp / "ElabBadRef.lean"
+    IO.FS.writeFile badRefFile badRefSrc
+    let rBadR ← runCmd "lean" #[badRefFile.toString] (env := envPairs)
+    check (rBadR.exitCode != 0) "bypassed refusal inside #lean_cut_seam must fail compilation"
+    check (hasSubstr (rBadR.stdout ++ rBadR.stderr) "refusal [BYPASSED]")
+      s!"expected BYPASSED error:\n{rBadR.stdout}\n{rBadR.stderr}"
+
+    IO.println "[PASS] testInLeanSeamElab"
   finally
     rmTree tmp
 
@@ -491,5 +615,6 @@ def main : IO UInt32 := do
   testSeamAndVC111 bin
   testDiff bin
   testWeaken bin
-  IO.println "\nAll 6 native lean-cut test suites PASSED."
+  testInLeanSeamElab
+  IO.println "\nAll 7 native lean-cut test suites PASSED."
   return 0
