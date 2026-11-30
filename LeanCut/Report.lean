@@ -139,7 +139,7 @@ def printSeamReport (s : SeamReport) : IO Unit := do
   if !s.refusalStatuses.isEmpty then
     IO.println "\n[REFUSALS] SW4 nearby incompatible constructions (realDef := badStub):"
     for rs in s.refusalStatuses do
-      let mark := if rs.status == "HELD" then "+" else "!"
+      let mark := if rs.status == "REFUTED" then "+" else if rs.status == "INCONCLUSIVE" then "~" else "!"
       IO.println s!"    {mark} [{rs.status}] {displayName rs.targetDef} := {displayName rs.badDef}: {rs.detail}"
 
   if !s.trustEscapes.isEmpty then
@@ -158,7 +158,11 @@ def printSeamReport (s : SeamReport) : IO Unit := do
     IO.println s!"\n[VERIFIED-BRIDGE] Reachable exec defs covered by non-parametric clean theorems ({s.verifiedDefs.size}):"
     for item in s.verifiedDefs.extract 0 (min 15 s.verifiedDefs.size) do
       let sample := String.intercalate ", " (item.sampleTheorems.extract 0 (min 3 item.sampleTheorems.size) |>.map displayName).toList
-      IO.println s!"    + {displayName item.defName} ({item.theoremCount} thm(s), e.g. {sample})"
+      let premTag :=
+        if item.unconditionalCount > 0 then ""
+        else if !item.actingPremises.isEmpty then s!"  [conditional: requires {item.actingPremises.toList}]"
+        else ""
+      IO.println s!"    + {displayName item.defName} ({item.theoremCount} thm(s), e.g. {sample}){premTag}"
     if s.verifiedDefs.size > 15 then
       IO.println s!"    ... and {s.verifiedDefs.size - 15} more"
 

@@ -443,26 +443,141 @@ def checkDefParametricIO (env : Environment) (thmTy : Expr) (defName : Name)
           | _ => none
         proveConditionalReplacement expandedTy replaced (some fvar)
 
-/-- SW4 Refusal Bypass Test (`T → T[realDef := badDef]`):
-    Tests whether replacing `realDef` by a declared nearby incompatible construction `badDef`
-    (unfolding `badDef` when non-recursive) still leaves theorem `T` provable by Lean's kernel.
-    If `true`, `T` failed to exclude the counterexample `badDef`. -/
-def checkDefRefusalBypassedIO (env : Environment) (thmTy : Expr) (realDef badDef : Name)
-    (isTargetPropDef : Name → Bool) : IO Bool := do
-  let some realCi := env.find? realDef | return false
-  let some badCi := env.find? badDef | return false
+/-- Three-valued SW0/SW4 outcome for a refusal counterexample `realDef := badDef`:
+    - `refuted`: Lean's kernel verified a proof of `¬ T[realDef := badDef]` (true refusal witness)
+    - `bypassed`: Lean's kernel verified `T → T[realDef := badDef]` (spec accepts the bad stub)
+    - `inconclusive`: bounded probe proved neither (by SW0, NOT a refusal witness) -/
+inductive RefusalOutcome where
+  | refuted
+  | bypassed
+  | inconclusive
+  deriving BEq, Inhabited
+
+/-- Generate a small set of concrete closed sample terms of type `ty` for SW4 refutation witnesses. -/
+private def sampleTermsForType (ty : Expr) : MetaM (Array Expr) := do
+  let ty' ← whnfR ty
+  match ty'.getAppFn.consumeMData with
+  | .const ``Nat _ => return #[mkNatLit 0, mkNatLit 1, mkNatLit 2]
+  | .const ``Bool _ => return #[.const ``Bool.false [], .const ``Bool.true []]
+  | .const ``Int _ => return #[mkApp (.const ``Int.ofNat []) (mkNatLit 0), mkApp (.const ``Int.ofNat []) (mkNatLit 1)]
+  | .const ``String _ => return #[mkStrLit ""]
+  | .const ``List [u] =>
+    let args := ty'.getAppArgs
+    if args.size == 1 then return #[mkApp (.const ``List.nil [u]) args[0]!]
+    else return #[]
+  | .const ``Option [u] =>
+    let args := ty'.getAppArgs
+    if args.size == 1 then return #[mkApp (.const ``Option.none [u]) args[0]!]
+    else return #[]
+  | _ =>
+    -- Fall back to `Inhabited.default` if synthesized
+    try
+      let u ← getLevel ty'
+      match u with
+      | .succ u' =>
+        let instTy := mkApp (.const ``Inhabited [u']) ty'
+        let inst ← synthInstance instTy
+        return #[mkApp2 (.const ``Inhabited.default [u']) ty' inst]
+      | _ => return #[]
+    catch _ => return #[]
+
+/-- Try to construct a kernel-verified proof of `¬ targetTy` (i.e. `targetTy → False`)
+    by instantiating leading quantifiers with small concrete witnesses (up to 16 combinations)
+    and proving `False` via `contradiction`, `omega`, or closed `decide`. -/
+private def tryProveNegation (targetTy : Expr) : MetaM Bool := do
+  runIsolated do
+    let negTy := mkForall `h .default targetTy (.const ``False [])
+    let _ ← check negTy
+    -- Enumerate up to 16 concrete argument tuples for leading ∀ binders
+    let rec collectTuples (e : Expr) (acc : Array (Array Expr)) : Nat → MetaM (Array (Array Expr))
+      | 0 => return acc
+      | f + 1 => do
+        if acc.isEmpty then return acc
+        match e.consumeMData with
+        | .forallE _ d b _ =>
+          let mut next : Array (Array Expr) := #[]
+          for pref in acc do
+            if next.size >= 16 then break
+            let dInst := d.instantiateRev pref
+            let isP ← try isProp dInst catch _ => pure false
+            if isP then
+              let prfOpt ← runIsolated (do
+                let m ← mkFreshExprSyntheticOpaqueMVar dInst
+                if ← tryCloseGoal m.mvarId! (hasArithSignal dInst) then
+                  return true
+                return false)
+              if prfOpt then
+                let m ← mkFreshExprSyntheticOpaqueMVar dInst
+                let _ ← tryCloseGoal m.mvarId! (hasArithSignal dInst)
+                let p ← instantiateMVars m
+                next := next.push (pref.push p)
+            else
+              let samples ← sampleTermsForType dInst
+              for s in samples do
+                if next.size >= 16 then break
+                next := next.push (pref.push s)
+          collectTuples b next f
+        | _ => return acc
+    let tuples ← collectTuples targetTy #[#[]] 6
+    let useOmega := hasArithSignal targetTy
+    for args in tuples do
+      let ok ← runIsolated do
+        withLCtx {} {} do
+          let mvar ← mkFreshExprSyntheticOpaqueMVar negTy
+          let (hId, g1) ← mvar.mvarId!.intro1
+          let g2 ← g1.withContext do
+            let appExpr := mkAppN (mkFVar hId) args
+            let appTy ← inferType appExpr
+            let _ ← check appExpr
+            let gA ← g1.assert `sw4_inst appTy appExpr
+            let (_, gB) ← gA.intro1
+            pure gB
+          -- Try standard `False` closers (`contradiction`, `omega`)
+          if ← tryCloseGoal g2 useOmega (allowAssumption := true) then
+            let prf ← instantiateMVars mvar
+            let _ ← check prf
+            return true
+          -- Also try closed `decide` on `¬ appTy`
+          let decOk ← g2.withContext do
+            let appExpr := mkAppN (mkFVar hId) args
+            let appTy ← inferType appExpr
+            if !appTy.hasFVar then
+              try
+                let notApp := mkApp (.const ``Not []) appTy
+                let notPrf ← mkDecideProof notApp
+                g2.assign (mkApp notPrf appExpr)
+                return true
+              catch _ => return false
+            else return false
+          if decOk then
+            let prf ← instantiateMVars mvar
+            let _ ← check prf
+            return true
+          return false
+      if ok then return true
+    return false
+
+/-- SW4 Refusal Check (`realDef := badDef`):
+    Replaces `realDef` with `badDef` (unfolding `badDef` when non-recursive) in `thmTy` and
+    checks both directions in Lean's kernel:
+      1. `refuted`: kernel verified `¬ T[realDef := badDef]` (true SW0/SW4 refusal witness)
+      2. `bypassed`: kernel verified `T → T[realDef := badDef]` (spec accepts the bad stub)
+      3. `inconclusive`: neither direction closed within budget (not counted as a refusal) -/
+def checkDefRefusalIO (env : Environment) (thmTy : Expr) (realDef badDef : Name)
+    (isTargetPropDef : Name → Bool) : IO RefusalOutcome := do
+  let some realCi := env.find? realDef | return .inconclusive
+  let some badCi := env.find? badDef | return .inconclusive
   let expandedTy ← expandPropDefsIO env thmTy realDef isTargetPropDef
   let lvlInsts := collectConstLevels realDef expandedTy
   if lvlInsts.size != 1 then
-    return false
+    return .inconclusive
   let us := lvlInsts[0]!
   if realCi.levelParams.length != us.length || badCi.levelParams.length != us.length then
-    return false
+    return .inconclusive
   let replacedRaw := expandedTy.replace fun sub =>
     match sub with
     | .const c _ => if c == realDef then some (.const badDef us) else none
     | _ => none
-  -- Unfold `badDef` in `replacedRaw` if non-recursive so `rfl`/`omega`/`decide` see its body
   let canUnfoldBad := match badCi with
     | .defnInfo di => !di.value.getUsedConstants.contains badDef
     | _ => false
@@ -481,7 +596,10 @@ def checkDefRefusalBypassedIO (env : Environment) (thmTy : Expr) (realDef badDef
       | .error _ => pure replacedRaw
     else
       pure replacedRaw
-  runMetaBoolIO env 700 do
-    proveConditionalReplacement expandedTy replacedTy none
+  if ← runMetaBoolIO env 700 (tryProveNegation replacedTy) then
+    return .refuted
+  if ← runMetaBoolIO env 700 (proveConditionalReplacement expandedTy replacedTy none) then
+    return .bypassed
+  return .inconclusive
 
 end LeanCut.Semantic

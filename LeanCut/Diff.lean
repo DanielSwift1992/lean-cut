@@ -99,7 +99,9 @@ def compareCertificates (base head : AuditResult)
         regressions := regressions.push { tag := "CLAIM-BROKEN", detail := s!"{displayName cs.claim} ({cs.status}: {cs.detail})" }
 
     for rs in hb.refusalStatuses do
-      if rs.status != "HELD" then
+      if rs.status == "INCONCLUSIVE" then
+        warnings := warnings.push { tag := "REFUSAL-INCONCLUSIVE", detail := s!"{displayName rs.targetDef} := {displayName rs.badDef} ({rs.detail})" }
+      else if rs.status != "REFUTED" then
         regressions := regressions.push { tag := "REFUSAL-BYPASSED", detail := s!"{displayName rs.targetDef} := {displayName rs.badDef} ({rs.status}: {rs.detail})" }
 
     if hb.coverageTenths + 1 < bb.coverageTenths then

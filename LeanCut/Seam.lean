@@ -203,6 +203,19 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
         parametricDefs := paramForThisThm
       }
 
+  -- Helper: extract explicit Prop premises (SW3a acting premises) of a theorem
+  let thmByName : Std.HashMap String TheoremAudit :=
+    thms.foldl (fun m r => m.insert r.name r) {}
+  let getActingPremises (tname : String) : Array String :=
+    match thmByName[tname]? with
+    | none => #[]
+    | some r =>
+      r.binders.filterMap fun b =>
+        if b.isProp && b.isExplicit then
+          let head := if b.typeHead.isEmpty then b.name else s!"{b.name}:{displayName b.typeHead}"
+          some head
+        else none
+
   -- 4. Classify every reachable executable def
   let mut trustEscapes : Array SeamEscapeItem := #[]
   let mut verifiedDefs : Array SeamBridgeItem := #[]
@@ -236,10 +249,23 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
           theorems := thmsForD.extract 0 (min 5 thmsForD.size)
         }
     else if !thmsForD.isEmpty then
+      let mut uncondCnt : Nat := 0
+      let mut minPremises : Option (Array String) := none
+      for tn in thmsForD do
+        let ps := getActingPremises tn
+        if ps.isEmpty then
+          uncondCnt := uncondCnt + 1
+        else
+          match minPremises with
+          | none => minPremises := some ps
+          | some prev => if ps.size < prev.size then minPremises := some ps
+      let actingP := if uncondCnt > 0 then #[] else minPremises.getD #[]
       verifiedDefs := verifiedDefs.push {
         defName := dname
         module := d.module
         theoremCount := thmsForD.size
+        unconditionalCount := uncondCnt
+        actingPremises := actingP
         sampleTheorems := thmsForD.extract 0 (min 5 thmsForD.size)
         callPath := pathDisp
       }
@@ -320,15 +346,25 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
               detail := "claim does not cover any exec def reachable from entrypoints"
             }
           else
+            let actPrem := getActingPremises cname
+            let isUncond := actPrem.isEmpty
+            let condNote :=
+              if isUncond then "unconditional"
+              else s!"conditional on {actPrem.toList} (SW3a/U2c: caller premises & nonemptiness remain open)"
             claimStatuses := claimStatuses.push {
               claim := cname
               status := "STANDS"
-              detail := s!"verified over {reachNonParam.length} reachable exec def(s)"
+              unconditional := isUncond
+              actingPremises := actPrem
+              detail := s!"verified over {reachNonParam.length} reachable exec def(s), {condNote}"
             }
 
   -- 7. Verify declared SW4 `refusals` (`realDef := badDef` nearby incompatible constructions)
+  --    Strictly follows SW0: only a kernel-verified `¬ T[real := bad]` counts as `REFUTED`;
+  --    a failed proof search is reported honestly as `INCONCLUSIVE`, never as `HELD`.
   let mut refusalStatuses : Array SeamRefusalStatus := #[]
   let mut failedRefusalCount : Nat := 0
+  let mut inconclusiveRefusalCount : Nat := 0
   for rawRef in refusals do
     match parseRefusalSpec rawRef with
     | none =>
@@ -372,21 +408,30 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
             detail := "0 clean non-parametric theorems cover target def (cannot exclude bad stub)"
           }
         else
+          let mut refutedBy : Array String := #[]
           let mut bypassed : Array String := #[]
-          let mut blockedBy : Array String := #[]
+          let mut inconc : Array String := #[]
           for tname in covering do
-            let isBypass ← match extracted.env.find? tname.toName with
+            let outcome ← match extracted.env.find? tname.toName with
               | some ci =>
                 if runParametricCheck then
-                  Semantic.checkDefRefusalBypassedIO extracted.env ci.type realName.toName badName.toName isTargetPropDef
+                  Semantic.checkDefRefusalIO extracted.env ci.type realName.toName badName.toName isTargetPropDef
                 else
-                  pure false
-              | none => pure false
-            if isBypass then
-              bypassed := bypassed.push tname
-            else
-              blockedBy := blockedBy.push tname
-          if blockedBy.isEmpty then
+                  pure .inconclusive
+              | none => pure .inconclusive
+            match outcome with
+            | .refuted => refutedBy := refutedBy.push tname
+            | .bypassed => bypassed := bypassed.push tname
+            | .inconclusive => inconc := inconc.push tname
+          if !refutedBy.isEmpty then
+            refusalStatuses := refusalStatuses.push {
+              targetDef := realName
+              badDef := badName
+              status := "REFUTED"
+              bypassedTheorems := bypassed
+              detail := s!"kernel proved ¬T[{displayName realName} := {displayName badName}] on {refutedBy.size}/{covering.size} theorem(s) (e.g. {displayName refutedBy[0]!})"
+            }
+          else if inconc.isEmpty && !bypassed.isEmpty then
             failedRefusalCount := failedRefusalCount + 1
             refusalStatuses := refusalStatuses.push {
               targetDef := realName
@@ -396,12 +441,13 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
               detail := s!"all {bypassed.size} covering theorem(s) still hold when replacing {displayName realName} with {displayName badName}"
             }
           else
+            inconclusiveRefusalCount := inconclusiveRefusalCount + 1
             refusalStatuses := refusalStatuses.push {
               targetDef := realName
               badDef := badName
-              status := "HELD"
+              status := "INCONCLUSIVE"
               bypassedTheorems := bypassed
-              detail := s!"{blockedBy.size}/{covering.size} covering theorem(s) resisted replacement (e.g. {displayName blockedBy[0]!})"
+              detail := s!"kernel probe proved neither ¬T nor T->T' on {inconc.size}/{covering.size} theorem(s) (SW0: not a refusal witness)"
             }
 
   let coverageTenths :=
@@ -420,6 +466,9 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
     failReasons := failReasons.push s!"{brokenClaimCount} declared claim(s) failed seam verification"
   if failedRefusalCount > 0 then
     failReasons := failReasons.push s!"{failedRefusalCount} SW4 refusal counterexample(s) bypassed specification"
+  if inconclusiveRefusalCount > 0 then
+    let msg := s!"{inconclusiveRefusalCount} SW4 refusal counterexample(s) inconclusive (SW0: solver did not prove ¬T[real := bad])"
+    if strictBoundary then failReasons := failReasons.push msg else warnReasons := warnReasons.push msg
   if !resolvedEntries.isEmpty && !reachable.isEmpty && verifiedDefs.isEmpty && !cleanThms.isEmpty && declaredPremises.size < reachable.size then
     failReasons := failReasons.push "0 reachable executable defs are covered by any non-parametric clean theorem (total spec/exec disconnect)"
   if !parametricSpecs.isEmpty then

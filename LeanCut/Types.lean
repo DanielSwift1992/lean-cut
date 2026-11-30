@@ -264,6 +264,8 @@ structure SeamBridgeItem where
   defName : String
   module : String
   theoremCount : Nat
+  unconditionalCount : Nat := 0
+  actingPremises : Array String := #[]
   sampleTheorems : Array String
   callPath : Array String
   deriving ToJson, FromJson, Inhabited
@@ -289,6 +291,8 @@ structure SeamParametricItem where
 structure SeamClaimStatus where
   claim : String
   status : String
+  unconditional : Bool := true
+  actingPremises : Array String := #[]
   detail : String
   deriving ToJson, FromJson, Inhabited
 

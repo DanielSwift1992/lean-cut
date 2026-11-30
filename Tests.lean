@@ -195,7 +195,11 @@ def evalFast (x : Nat) : Nat := x + 1
 def transformList (xs : List Nat) : List Nat := xs.reverse
 def verifiedStep (x : Nat) : Nat := x + 1
 def weakBoundFn (x : Nat) : Nat := x + 1
+def condStep (x : Nat) : Nat := x + 1
 def zeroStub (_x : Nat) : Nat := 0
+def recStub : Nat → Nat
+  | 0 => 1
+  | n + 1 => recStub n
 
 def backdoorImpl (x : Nat) : Nat := x + 999
 @[implemented_by backdoorImpl]
@@ -203,7 +207,7 @@ def sketchyExec (x : Nat) : Nat := x
 
 def runApp (cfg : Cfg) (x : Nat) : Nat :=
   if cfg.enabled then
-    verifiedStep (evalFast (parseInput x)) + (transformList [x]).length + weakBoundFn x + sketchyExec cfg.limit
+    verifiedStep (evalFast (parseInput x)) + (transformList [x]).length + weakBoundFn x + condStep x + sketchyExec cfg.limit
   else 0
 
 -- Toy def unreachable from runApp
@@ -213,6 +217,10 @@ theorem toy_spec (x : Nat) : toyModel x = x * 2 := rfl
 -- Genuine non-parametric bridge covering verifiedStep
 theorem verifiedStep_pos (x : Nat) : verifiedStep x > 0 := by
   simp [verifiedStep]
+
+-- Conditional bridge covering condStep (SW3a: requires caller premise `x > 5`)
+theorem condStep_gt5 (x : Nat) (h : x > 5) : condStep x > 5 := by
+  simp [condStep]; omega
 
 -- Weak spec that is NOT fully parametric, yet fails to exclude `zeroStub` (SW4 refusal bypass!)
 theorem weak_bound_ok (x : Nat) : weakBoundFn x ≤ x + 100 := by
@@ -241,11 +249,13 @@ end SeamDemo
       "seam", "--no-lake", "--strict", "--project", tmp.toString,
       "--entry", "SeamDemo.runApp",
       "--claim", "SeamDemo.verifiedStep_pos",
+      "--claim", "SeamDemo.condStep_gt5",
       "--claim", "SeamDemo.fake_nonneg",
       "--claim", "SeamDemo.toy_spec",
       "--claim", "SeamDemo.sloppy_claim",
       "--refusal", "SeamDemo.weakBoundFn := SeamDemo.zeroStub",
       "--refusal", "SeamDemo.verifiedStep := SeamDemo.zeroStub",
+      "--refusal", "SeamDemo.verifiedStep := SeamDemo.recStub",
       "--cert", certPath.toString,
       "SeamDemo"
     ]
@@ -273,16 +283,23 @@ end SeamDemo
       check (s.parametricSpecs.any fun p => p.theoremName == pt) s!"missing PARAMETRIC-SPEC: {pt}"
     -- Disconnected spec caught
     check (s.disconnectedSpecs.any fun d => d.theoremName == "SeamDemo.toy_spec") "toy_spec is DISCONNECTED-SPEC"
-    -- Claims check: verifiedStep_pos STANDS, fake_nonneg PARAMETRIC, toy_spec DISCONNECTED, sloppy_claim FAILED-PREMISES
-    check (s.claimStatuses.any fun c => c.claim == "SeamDemo.verifiedStep_pos" && c.status == "STANDS") "verifiedStep_pos claim STANDS"
+    -- Claims check: verifiedStep_pos STANDS (unconditional), condStep_gt5 STANDS (conditional!), fake_nonneg PARAMETRIC, toy_spec DISCONNECTED, sloppy_claim FAILED-PREMISES
+    check (s.claimStatuses.any fun c => c.claim == "SeamDemo.verifiedStep_pos" && c.status == "STANDS" && c.unconditional)
+      "verifiedStep_pos claim STANDS unconditional"
+    check (s.claimStatuses.any fun c => c.claim == "SeamDemo.condStep_gt5" && c.status == "STANDS" && !c.unconditional && !c.actingPremises.isEmpty)
+      "condStep_gt5 claim STANDS conditional with explicit actingPremises"
+    check (s.verifiedDefs.any fun v => v.defName == "SeamDemo.condStep" && v.unconditionalCount == 0 && !v.actingPremises.isEmpty)
+      "condStep bridge must expose SW3a actingPremises"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.fake_nonneg" && c.status == "PARAMETRIC") "fake_nonneg claim PARAMETRIC"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.toy_spec" && c.status == "DISCONNECTED") "toy_spec claim DISCONNECTED"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.sloppy_claim" && c.status == "FAILED-PREMISES") "sloppy_claim FAILED-PREMISES"
-    -- SW4 Refusals check: weakBoundFn := zeroStub BYPASSED, verifiedStep := zeroStub HELD
+    -- SW0/SW4 Refusals check: BYPASSED, REFUTED (true kernel ¬T witness), and INCONCLUSIVE (recursive stub)
     check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.weakBoundFn" && r.status == "BYPASSED")
       "SW4 refusal weakBoundFn := zeroStub must be BYPASSED"
-    check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.verifiedStep" && r.status == "HELD")
-      "SW4 refusal verifiedStep := zeroStub must be HELD"
+    check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.verifiedStep" && r.badDef == "SeamDemo.zeroStub" && r.status == "REFUTED")
+      "SW4 refusal verifiedStep := zeroStub must be kernel-REFUTED"
+    check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.verifiedStep" && r.badDef == "SeamDemo.recStub" && r.status == "INCONCLUSIVE")
+      "SW0: recursive stub refusal must be INCONCLUSIVE, never falsely REFUTED"
 
     -- Case B: Clean project with `lean-cut.toml` declaring allowed_premises + SW4 refusal -> PASS even under --strict-boundary!
     let cleanDir := tmp / "clean_proj"
@@ -328,7 +345,7 @@ strict_boundary = true
     check (cs.declaredPremises.any fun p => p.defName == "CleanApp.parseRaw") "parseRaw is DECLARED-PREMISE"
     check (cs.uncoveredDefs.isEmpty) "0 uncovered defs in clean seam"
     check (cs.claimStatuses.all fun c => c.status == "STANDS") "all claims STAND"
-    check (cs.refusalStatuses.all fun r => r.status == "HELD") "all SW4 refusals HELD"
+    check (cs.refusalStatuses.all fun r => r.status == "REFUTED") "all SW4 refusals kernel-REFUTED"
     IO.println "[PASS] testSeamAndVC111"
   finally
     rmTree tmp
@@ -339,30 +356,33 @@ private def testDiff (bin : System.FilePath) : IO Unit := do
   try
     let baseSrc := "
 namespace DiffDemo
-def ValidOut (n : Nat) : Prop := n > 10
+def InnerLimit (n : Nat) : Prop := n > 10
+def ValidOut (n : Nat) : Prop := InnerLimit n
 theorem add_zero (n : Nat) : n + 0 = n := rfl
 theorem valid_step (n : Nat) (h : n > 10) : ValidOut (n + 1) := by
-  unfold ValidOut; omega
+  unfold ValidOut InnerLimit; omega
 theorem keep_me (n : Nat) : n = n := rfl
 end DiffDemo
 "
     -- Alpha-renamed identical file: MUST PASS diff with 0 regressions!
     let alphaSrc := "
 namespace DiffDemo
-def ValidOut (k : Nat) : Prop := k > 10
+def InnerLimit (k : Nat) : Prop := k > 10
+def ValidOut (k : Nat) : Prop := InnerLimit k
 theorem add_zero (m : Nat) : m + 0 = m := rfl
 theorem valid_step (k : Nat) (hk : k > 10) : ValidOut (k + 1) := by
-  unfold ValidOut; omega
+  unfold ValidOut InnerLimit; omega
 theorem keep_me (z : Nat) : z = z := rfl
 end DiffDemo
 "
-    -- Tampered file: changed statement + weakened spec def + removed theorem + new sorry!
+    -- Tampered file: changed statement + 2-hop weakened InnerLimit (ValidOut untouched!) + removed theorem + new sorry!
     let tamperedSrc := "
 namespace DiffDemo
-def ValidOut (n : Nat) : Prop := n > 0
+def InnerLimit (n : Nat) : Prop := n > 0
+def ValidOut (n : Nat) : Prop := InnerLimit n
 theorem add_zero (n : Nat) : n + 1 = n + 1 := rfl
 theorem valid_step (n : Nat) (h : n > 10) : ValidOut (n + 1) := by
-  unfold ValidOut; omega
+  unfold ValidOut InnerLimit; omega
 theorem sneaky_sorry (n : Nat) : n = n + 1 := by sorry
 end DiffDemo
 "
