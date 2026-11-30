@@ -14,17 +14,18 @@ jobs:
         lean: ["v4.35.0", "v4.36.0"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: Install elan & Lean 4 (${{ matrix.lean }})
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "leanprover/lean4:${{ matrix.lean }}"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Install package & verify CLI
+      - name: Build lean-cut
+        env:
+          ELAN_TOOLCHAIN: "leanprover/lean4:${{ matrix.lean }}"
         run: |
-          pip install -e .
-          lean-cut --version
-      - name: Run full test suite
+          lake build
+          .lake/build/bin/lean-cut --version
+      - name: Run native test suite
+        env:
+          ELAN_TOOLCHAIN: "leanprover/lean4:${{ matrix.lean }}"
         run: |
-          python3 -m unittest discover -s tests -v
+          lake test

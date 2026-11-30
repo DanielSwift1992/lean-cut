@@ -1,19 +1,24 @@
 name: "lean-cut"
-description: "Kernel-term auditor, execution-to-proof boundary checker, PR diff gate, and typeclass weakener for Lean 4"
+description: "Native Lean 4 kernel-term auditor, execution-to-proof seam checker, PR diff gate, and typeclass weakener"
 inputs:
   project:
     description: "Path to the already-built Lean 4 project directory"
     required: false
     default: "."
   modules:
-    description: "Space-separated root Lean module names to audit"
-    required: true
+    description: "Space-separated root Lean module names to audit (optional if set in lean-cut.toml)"
+    required: false
+    default: ""
+  manifest:
+    description: "Optional path to a lean-cut.toml seam manifest"
+    required: false
+    default: ""
   entry:
-    description: "Optional space-separated entrypoint def(s) for execution-to-proof boundary cut"
+    description: "Optional space-separated entrypoint def(s) for execution-to-proof seam cut"
     required: false
     default: ""
   strict-boundary:
-    description: "Treat uncovered executable defs and disconnected specs as FAIL (true/false)"
+    description: "Treat uncovered executable defs, disconnected specs, and parametric specs as FAIL (true/false)"
     required: false
     default: "false"
   label:
@@ -41,25 +46,40 @@ inputs:
     required: false
     default: "false"
   no-semantic:
-    description: "Skip MetaM semantic vacuity & tautology checks (true/false)"
+    description: "Skip MetaM semantic probes (true/false)"
     required: false
     default: "false"
 runs:
   using: "composite"
   steps:
-    - name: Run lean-cut kernel audit
+    - name: Build and run lean-cut
       shell: bash
       run: |
         set -euo pipefail
-        export PYTHONPATH="${{ github.action_path }}/src:${PYTHONPATH:-}"
+        PROJ_DIR="$(cd "${{ inputs.project }}" && pwd)"
+        if [ -f "$PROJ_DIR/lean-toolchain" ]; then
+          export ELAN_TOOLCHAIN="$(tr -d '[:space:]' < "$PROJ_DIR/lean-toolchain")"
+        fi
+        (cd "${{ github.action_path }}" && lake build lean-cut)
+        BIN="${{ github.action_path }}/.lake/build/bin/lean-cut"
+
+        SUBCMD="audit"
+        if [ -n "${{ inputs.manifest }}" ] || [ -n "${{ inputs.entry }}" ] || [ -f "$PROJ_DIR/lean-cut.toml" ]; then
+          SUBCMD="seam"
+        fi
+
         EXTRA_FLAGS=()
+        if [ -n "${{ inputs.manifest }}" ]; then
+          EXTRA_FLAGS+=(--manifest "${{ inputs.manifest }}")
+        fi
         if [ -n "${{ inputs.label }}" ]; then
           EXTRA_FLAGS+=(--label "${{ inputs.label }}")
         fi
         if [ -n "${{ inputs.entry }}" ]; then
           # shellcheck disable=SC2206
-          ENTRY_ARR=(${{ inputs.entry }})
-          EXTRA_FLAGS+=(--entry "${ENTRY_ARR[@]}")
+          for E in ${{ inputs.entry }}; do
+            EXTRA_FLAGS+=(--entry "$E")
+          done
         fi
         if [ "${{ inputs.strict-boundary }}" = "true" ]; then
           EXTRA_FLAGS+=(--strict-boundary)
@@ -76,10 +96,11 @@ runs:
         if [ "${{ inputs.no-semantic }}" = "true" ]; then
           EXTRA_FLAGS+=(--no-semantic)
         fi
+
         RC=0
         # shellcheck disable=SC2086
-        python3 -m lean_cut run \
-          --project "${{ inputs.project }}" \
+        "$BIN" "$SUBCMD" \
+          --project "$PROJ_DIR" \
           --cert "${{ inputs.cert }}" \
           --markdown "${{ inputs.markdown }}" \
           "${EXTRA_FLAGS[@]}" \

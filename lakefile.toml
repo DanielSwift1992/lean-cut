@@ -1,0 +1,17 @@
+name = "lean-cut"
+version = "1.0.0"
+defaultTargets = ["lean-cut"]
+testDriver = "lean_cut_tests"
+
+[[lean_lib]]
+name = "LeanCut"
+
+[[lean_exe]]
+name = "lean-cut"
+root = "Main"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "lean_cut_tests"
+root = "Tests"
+supportInterpreter = true

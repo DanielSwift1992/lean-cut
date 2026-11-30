@@ -1,133 +1,128 @@
 # lean-cut
 
-Kernel-term auditor, execution-to-proof boundary checker, PR diff gate, and typeclass weakener for Lean 4.
+**Native Lean 4 kernel-term auditor, execution-to-proof seam checker, PR diff gate, and typeclass weakener.**
 
-## Problem
+`lean-cut` is a standalone Lean 4 Lake package with zero external dependencies and no Python runtime. It imports compiled `.olean` kernel terms directly and answers three questions about a Lean 4 codebase:
 
-A green `lake build` guarantees that a proof term matches its type. It does not check whether the proof actually depended on its hypotheses, whether premises are jointly redundant or contradictory, whether dead hypotheses are hidden across helper lemmas, whether a PR quietly changed a theorem statement or helper definition, or whether the proven theorems actually cover the code executed from `main`.
+1. **Audit and Price Ledger (`lean-cut audit`):** What does each theorem actually rest on, which premises are vacuous, redundant, or dead across the call graph, and which theorems stand or fall if you drop each axiom or runtime escape?
+2. **Execution-to-Proof Seam (`lean-cut seam` + `lean-cut.toml`):** Starting from your executable entrypoints (such as `main`), which reachable definitions are covered by genuine, non-parametric theorems, which escape into `unsafe` / `@[implemented_by]` / `@[extern]` / `opaque`, and which remain named unverified premises?
+3. **Transitions (`lean-cut diff` and `lean-cut weaken`):** Did a commit tamper with theorem statements, weaken helper spec definitions, or drop seam coverage? And which unused `Prop` typeclass binders can be removed across transitive waves?
 
-All five cases below pass `lake build`, `linter.unusedVariables`, and `#print axioms` with no warnings:
+## Why kernel-term auditing
 
-```lean
--- 1. Dead premise silenced with `have _ := h_safe` (or `simp_all` / `bv_omega`)
-theorem step_safe (n : Nat) (h_safe : n > 100) (h_even : n % 2 = 0) :
-    (n + 2) % 2 = 0 := by
-  have _ := h_safe; omega
+A Lean 4 proof can pass typechecking with zero compiler warnings and zero `sorry` while still proving something much weaker than intended:
 
--- 2. Vacuous premise hidden behind a local definition (`h` is live in `omega`)
-def ValidWindow (n : Nat) : Prop := n > 10 ∧ n < 5
-theorem magic (n : Nat) (h : ValidWindow n) : n = 999 := by
-  unfold ValidWindow at h; omega
+- Silenced or dead-bound hypotheses (`_h_safe : n > 100`, `have _ := h_safe`, or forwarding `h` into a helper that drops it).
+- Contradictory premises (`ValidWindow n := n > 10 ∧ n < 5`) or tautological conclusions that hold without the declared `Prop` hypotheses.
+- Semantically redundant hypotheses, including overlapping pairs where each premise is leave-one-out redundant but dropping both breaks the theorem.
+- Collapsed specifications (`def IsAuthorized _ := True`, `def check _ _ := true`) or runtime overrides (`@[implemented_by]`, `@[extern]`, `unsafe`).
+- Parametric or self-identity theorems (`evalFast x = evalFast x`, `evalFast x ≥ 0`, `(transform xs).length ≥ 0`, `x = y → evalFast x = evalFast y`) that hold for any function `f` of the same type and say nothing about the implementation of `evalFast`.
+- Disconnected verification, where proofs cover a toy model while `main` executes a different unverified path.
 
--- 3. Overlapping / live-redundant premises (each leave-one-out redundant, not jointly droppable)
-theorem overlap (n : Nat) (h1 : n > 10) (h2 : n > 10) : n > 5 := by
-  cases n with
-  | zero => exact absurd h1 (by decide)
-  | succ _ => exact Nat.lt_trans (by decide : 5 < 10) h2
+## Build and install
 
--- 4. Multi-hop dead premise forwarded through a helper lemma that ignores it
--- 5. Disconnected spec: theorems prove properties of `evalSpec`, while `main` runs `evalFast`
+`lean-cut` builds in a few seconds with any Lean 4.35 or 4.36 toolchain (zero dependencies):
+
+```bash
+git clone https://github.com/DanielSwift1992/lean-cut.git
+cd lean-cut
+lake build
+lake test
 ```
 
-## Overview
+You can also add it directly as a Lake dependency in your `lakefile.toml` so `lake exe lean-cut` always matches your project's exact Lean toolchain:
 
-`lean-cut` reads compiled `.olean` kernel environments directly via Lean's `MetaM` (`importAll := true`, including Lean 4.36 `module` files) and provides four commands:
-
-1. **`lean-cut run`**: inspects elaborated proof terms after tactics finish, prunes dead `let`/`have` chains, computes whole-graph transitive binder and struct-field liveness across helper lemmas, checks trust-boundary escapes, runs bounded kernel-verified (`Meta.check`) probes for vacuous premises (with minimal contradictory core), tautological goals, and joint premise redundancy (minimal sufficient core and overlapping-premise detection), and writes a deterministic SHA-256 certificate.
-2. **`lean-cut boundary`**: traces the executable call graph from entrypoint definitions (e.g. `main` or public API functions) and partitions reachable code into verified bridges, runtime trust escapes (`unsafe`, `@[implemented_by]`, `@[extern]`, `opaque`/`partial`), uncovered execution premises, and disconnected specifications whose definitions are unreachable from the entrypoint.
-3. **`lean-cut diff`**: compares base and head certificates to catch new regressions, α-invariant theorem statement changes (`type_sha256`), helper spec-definition changes (`def_sha256`), deleted theorems, and proof-size blowups, while ignoring binder renames.
-4. **`lean-cut weaken`**: removes unused `Prop`-typed typeclass binders from theorems in transitive waves (skipping `instance` search guards), rebuilding after each wave and rolling back automatically on build failure until a fixpoint is reached.
-
-## Checks
-
-| Scope | Severity | What it checks |
-|---|---|---|
-| **Trust boundary** | `FAIL` | Transitive `sorryAx` (including `private` helpers), custom axioms, `native_decide` / `bv_decide` / `trustCompiler` (configurable via `--allow-bv-decide` / `--allow-native-decide`), transitive `unsafe`, project-local `@[implemented_by]` (excluding compiler-generated `*.ctorIdx`) and `@[extern]` |
-| **Spec & joint semantic cut** | `FAIL` / `WARN` | Constant-body / collapsed `True` or `False` project `def`s; kernel-verified vacuous premises with minimal contradictory core (MUS); tautological goals (`Q` without `Prop` premises); joint premise redundancy with minimal sufficient core and overlapping-premise detection; vacuous `False.elim`; syntactic self-identity goals (`e = e`, `e ↔ e`, `True`) |
-| **Direct & transitive dead premises** | `FAIL` / `WARN` | Explicit `Prop` hypotheses silenced via `_h`, `intro _`, `have _ := h`, dead `have` chains, `simp_all`/`omega`, or multi-hop forwarding into dead helper slots (`FAIL`); unused theorem `Prop` typeclasses (`WARN`, fixable via `lean-cut weaken` with full cascade preview; `instance` search guards reported separately); direct and transitive unused structure fields across theorems and `def`s (`WARN`) |
-| **Execution boundary & PR diff** | `FAIL` / `WARN` | `lean-cut boundary`: reachable `unsafe`/`@[implemented_by]`/`@[extern]`/`partial` escapes (`FAIL`), uncovered execution premises (excluding compiler-generated field getters), and disconnected specs (excluding trivial `e = e` theorems); `lean-cut diff`: α-invariant `STATEMENT-CHANGED`, `SPEC-DEF-CHANGED`, `THEOREM-REMOVED`, boundary regressions, and `tree / DAG` blowup hotspots |
+```toml
+[[require]]
+name = "lean-cut"
+git = "https://github.com/DanielSwift1992/lean-cut"
+rev = "v1.0.0"
+```
 
 ## Quick start
 
-Requires Python 3.10+ (no third-party Python dependencies) and an existing Lean 4 / Lake toolchain:
+### 1. Audit and Price Ledger
 
 ```bash
-git clone https://github.com/DanielSwift1992/lean-cut
-cd lean-cut
-pip install -e .
+lean-cut audit --project /path/to/your/lean-project --strict MyProject
 ```
 
-Audit a compiled Lean 4 project (`lake build` must succeed first):
+Generates a deterministic SHA-256 Cut Certificate JSON (`--cert`) and Markdown report (`--markdown`) containing:
+
+- **Price Ledger ("What stands if you drop X"):** For every axiom (`sorryAx`, custom axioms, `native_decide`, `bv_decide`, `Classical.choice`, `propext`, `Quot.sound`) and runtime escape (`unsafe`, `@[implemented_by]`, `@[extern]`), reports how many theorems fall and how many stand without it.
+- **Level 1 (Trust Boundary and Semantic Cut):** `sorryAx`, custom axioms, `native_decide` / `bv_decide`, `unsafe` / `@[implemented_by]` / `@[extern]` (excluding compiler-generated `<Inductive>.ctorIdx`), collapsed spec definitions, kernel-verified vacuous premises with minimal contradictory core (MUS), tautological goals, joint subset redundancy with minimal premise core and overlap detection, and syntactic self-identity goals (`e = e`, `e ↔ e`, `True`).
+- **Level 2 (Whole-Graph Binder and Field Liveness):** Direct and multi-hop transitive dead `Prop` hypotheses (pruning dead `let` / `have` chains), unused `Prop` typeclass binders separated from `instance` search guards, and whole-graph transitive structure field projection audits across both theorems and definitions.
+- **Level 3 (Kernel Size and Cut Skeleton):** Deduplicated DAG vs. unfolded tree node counts with the highest-impact shared subterm, Tarjan SCC rings, bottom-up rank, and bottleneck lemmas by transitive dependents.
+
+### 2. Execution-to-Proof Seam (`lean-cut.toml`)
+
+Create a `lean-cut.toml` at your project root to declare the publication root, entrypoints, headline claims, and explicitly accepted premises:
+
+```toml
+label = "MyApp"
+modules = ["MyApp", "MyApp.Main"]
+entries = ["MyApp.Main.main"]
+claims = ["MyApp.soundness"]
+allowed_premises = ["MyApp.parseInput"]
+strict_boundary = true
+```
+
+Run the seam check:
 
 ```bash
-lean-cut run --project /path/to/your-lean-repo MyRootModule \
-  --cert cut-certificate.json \
-  --markdown cut-report.md \
-  --strict
+lean-cut seam --project /path/to/your/lean-project --strict --cert seam.json
 ```
 
-Check the execution-to-proof boundary from `main` (or an explicit `--entry`):
+For every reachable executable definition, `lean-cut seam` classifies it as:
+
+- `VERIFIED-BRIDGE`: Covered by at least one clean, **non-parametric** theorem.
+- `DECLARED-PREMISE`: Explicitly named in `allowed_premises` of `lean-cut.toml`.
+- `EXEC-TRUST-ESCAPE`: Reachable `unsafe`, `@[implemented_by]`, `@[extern]`, or `opaque` / `partial` definition with its shortest call path from the entrypoint.
+- `UNCOVERED-EXEC`: Reachable definition with zero covering theorems and not declared in `allowed_premises` (compiler structure field getters are excluded).
+- `DISCONNECTED-SPEC`: Clean theorem about target executable definitions that are unreachable from the entrypoints.
+
+**Kernel-verified parametric replacement test (`∀ f, T[d := f]`):** Before crediting a theorem `T` as covering an executable definition `d`, `lean-cut` replaces every occurrence of `d` in `T`'s statement with a fresh universally quantified variable `f : typeof d` and tests whether Lean's kernel proves `∀ f, T[d := f]` without `d`'s body. If provable, `T` is reported as `PARAMETRIC-SPEC` and cannot credit `d` as verified.
+
+### 3. PR Regression Gate (`lean-cut diff`)
+
+Compare Cut Certificates across commits to block silent regressions and statement tampering without requiring the entire repository to pass `--strict`:
 
 ```bash
-lean-cut boundary --project /path/to/your-lean-repo --entry MyApp.main MyRootModule --strict
+lean-cut diff --strict base-cert.json head-cert.json
 ```
 
-Compare base and head certificates in a PR:
+Detects:
+- `STATEMENT-CHANGED`: Alpha-invariant kernel type fingerprint changed (renaming bound variables produces zero diff; changing any proposition or predicate fails).
+- `SPEC-DEF-CHANGED`: A theorem's statement did not change, but a target `def` referenced in its statement did.
+- `THEOREM-REMOVED`: A theorem disappeared between base and head.
+- `NEW-SORRY`, `NEW-CUSTOM-AXIOM`, `NEW-NATIVE-DECIDE`, `NEW-BV-DECIDE`, `NEW-TRUST-LEAK`, `NEW-DEGEN-SPEC`, `NEW-SEMANTIC-VACUOUS`, `NEW-TAUTOLOGY`, `NEW-REDUNDANT-PROP`, `NEW-UNUSED-PROP`, `NEW-TRANSITIVE-UNUSED-PROP`.
+- `NEW-EXEC-TRUST-ESCAPE`, `NEW-PARAMETRIC-SPEC`, `CLAIM-BROKEN`, `BOUNDARY-COVERAGE-DROP` (when seam reports are present).
+- `BLOWUP-REGRESSION`: Kernel tree/DAG blowup grew by 5x or more.
+
+### 4. Fixpoint Typeclass Weakener (`lean-cut weaken`)
+
+Removes unused `Prop`-typed typeclass binders (such as `[StrictLT α]` or `[LawfulMonad m]`) in transitive waves until fixed point, using Lean's kernel `DeclarationRanges` for exact source locations, skipping `instance` declarations (potential typeclass search guards), and rolling back automatically if any wave fails to rebuild:
 
 ```bash
-lean-cut diff base-cert.json head-cert.json --markdown pr-diff.md --strict
+# Preview wave-1 and predicted transitive cascade candidates without editing files
+lean-cut weaken --project /path/to/project --dry-run MyProject
+
+# Apply wave by wave, rebuilding and verifying with Lake at each step
+lean-cut weaken --project /path/to/project --apply MyProject
 ```
-
-Preview or apply transitive typeclass weakening:
-
-```bash
-lean-cut weaken --project /path/to/your-lean-repo MyRootModule          # dry-run
-lean-cut weaken --project /path/to/your-lean-repo MyRootModule --apply  # fixpoint waves + lake build
-```
-
-You can also run without installing via `PYTHONPATH=src python3 -m lean_cut ...`.
 
 ## GitHub Actions
 
 ```yaml
-- name: Build Lean proofs
-  run: lake build
-
-- name: Kernel proof integrity gate
-  uses: DanielSwift1992/lean-cut@main
+- uses: DanielSwift1992/lean-cut@v1.0.0
   with:
-    project: "."
-    modules: "MyRootModule"
+    project: .
+    modules: MyProject
     strict: "true"
-    # entry: "MyApp.main"
-    # strict-boundary: "false"
-    # allow-bv-decide: "true"
 ```
 
-Writes `lean-cut-certificate.json` and publishes the Markdown report to `GITHUB_STEP_SUMMARY`.
-
-## Testing and benchmarks
-
-Tested on Lean `v4.35.0` and `v4.36.0` across 45,000+ compiled theorems:
-
-- **Batteries (`v4.36.0`, 1,974 theorems):** 0 unused explicit `Prop` hypotheses and 0 unused `Prop` typeclass binders flagged.
-- **Iris (`v4.36.0`, 7,980 theorems):** full kernel + semantic + transitive audit completes in **~34 seconds** with 0 false `TRUST-LEAK`s, 0 false vacuity/redundancy flags, and clean separation of theorem typeclasses vs `instance` search guards.
-- **Unit test suite (`tests/`):** 4 test suites covering adversarial linter bypasses, spec collapse, vacuous MUS cores, joint vs overlapping premise redundancy, multi-hop transitive Prop and struct-field liveness, `instance` guard protection, PR spec-drift diffing, and split vs connected execution boundaries.
-- **Throughput:** full kernel, semantic, and fingerprint audit on 1,612 theorems and 2,037 definitions runs in ~9 seconds.
-
-Run the local test suite:
-
-```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
-```
-
-## Limitations
-
-- **Bounded semantic checks:** vacuity, tautology, and joint redundancy probes use a fixed per-theorem heartbeat budget and standard tactics (`omega`, `simp`, `decide`, `rfl`, `contradiction`). Every finding is verified by `Meta.check` (no false positives when reported), but deep domain-specific contradictions will not be found automatically.
-- **Typeclass search guards:** an unused `Prop` typeclass binder on an `instance` declaration may intentionally restrict typeclass synthesis priority; `lean-cut` reports these separately and `lean-cut weaken` skips `instance` declarations by default.
-- **Conservative structural analysis:** binder pairing stops on eta-contracted proof terms rather than guessing, and structures passed opaquely into non-target functions or `Eq.rec` are treated as escaped.
-- **Boundary coverage is syntactic over statements:** `lean-cut boundary` verifies whether a clean theorem statement references a reachable executable definition (directly or through a `Prop` wrapper); it still cannot judge whether that theorem statement matches an informal specification.
+When `lean-cut.toml` exists in `project` (or `manifest` / `entry` is provided), the action automatically runs `lean-cut seam`, builds `lean-cut` against the project's own `lean-toolchain`, writes the Cut Certificate JSON, and posts the Markdown report to `GITHUB_STEP_SUMMARY` even when the gate fails.
 
 ## License
 
-Apache-2.0
+Apache 2.0. See [LICENSE](LICENSE).

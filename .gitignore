@@ -1,12 +1,6 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
-dist/
-build/
-.venv/
+.lake/
 *.olean
 *.ilean
 *.c
-*.jsonl
-.lake/
+*.o
 .DS_Store

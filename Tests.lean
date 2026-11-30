@@ -1,0 +1,449 @@
+import Lean
+import LeanCut
+
+open Lean LeanCut
+
+private def check (cond : Bool) (msg : String) : IO Unit := do
+  if !cond then
+    throw <| IO.userError s!"ASSERTION FAILED: {msg}"
+
+private def runCmd (cmd : String) (args : Array String) (cwd : Option System.FilePath := none)
+    (env : Array (String × Option String) := #[]) : IO IO.Process.Output :=
+  IO.Process.output { cmd := cmd, args := args, cwd := cwd, env := env }
+
+private def mkTempDir (prefixName : String) : IO System.FilePath := do
+  let out ← runCmd "mktemp" #["-d", s!"/tmp/{prefixName}_XXXXXX"]
+  if out.exitCode != 0 then
+    throw <| IO.userError s!"mktemp failed: {out.stderr}"
+  return System.FilePath.mk (trimStr out.stdout)
+
+private def rmTree (p : System.FilePath) : IO Unit := do
+  let _ ← runCmd "rm" #["-rf", p.toString]
+
+private def compileLeanFile (dir : System.FilePath) (modName : String) : IO Unit := do
+  let src := dir / s!"{modName}.lean"
+  let olean := dir / s!"{modName}.olean"
+  let out ← runCmd "lean" #["-o", olean.toString, src.toString] (cwd := some dir)
+    (env := #[("LEAN_PATH", some dir.toString)])
+  if out.exitCode != 0 then
+    throw <| IO.userError s!"lean -o failed on {src}:\n{out.stdout}\n{out.stderr}"
+
+private def locateLeanCutBin : IO System.FilePath := do
+  let app ← IO.appPath
+  match app.parent with
+  | some dir =>
+    let cand := dir / "lean-cut"
+    if ← cand.pathExists then return cand
+  | none => pure ()
+  let fallback := System.FilePath.mk ".lake/build/bin/lean-cut"
+  if ← fallback.pathExists then return fallback
+  throw <| IO.userError "lean-cut binary not found (run `lake build` first)"
+
+/-! ## 1. Pure Lean 4 SHA-256 NIST Vectors -/
+private def testSha256 : IO Unit := do
+  check (Hash.sha256 "" == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    s!"sha256('') mismatch: {Hash.sha256 ""}"
+  check (Hash.sha256 "abc" == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    s!"sha256('abc') mismatch: {Hash.sha256 "abc"}"
+  check (Hash.sha256 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" ==
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    "sha256 NIST 2-block vector mismatch"
+  IO.println "[PASS] testSha256"
+
+/-! ## 2. Manifest (`lean-cut.toml`) Parser -/
+private def testManifestParser : IO Unit := do
+  let sample := "
+# Seam manifest for test project
+label = \"DemoSeam\"
+[seam]
+modules = [\"Demo.Main\"]
+entries = [
+  \"Demo.main\",
+  \"Demo.api\"
+]
+claims = [\"Demo.soundness\"]
+allowed_premises = [\"Demo.parseInput\"]
+[policy]
+strict_boundary = true
+allow_bv_decide = true
+"
+  match Manifest.parseToml sample with
+  | .error e => throw <| IO.userError s!"parseToml failed: {e}"
+  | .ok m =>
+    check (m.label == some "DemoSeam") "manifest label"
+    check (m.modules == #["Demo.Main"]) "manifest modules"
+    check (m.entries == #["Demo.main", "Demo.api"]) "manifest entries"
+    check (m.claims == #["Demo.soundness"]) "manifest claims"
+    check (m.allowedPremises == #["Demo.parseInput"]) "manifest allowedPremises"
+    check m.strictBoundary "manifest strictBoundary"
+    check m.allowBvDecide "manifest allowBvDecide"
+    check (!m.allowNativeDecide) "manifest allowNativeDecide default false"
+  match Manifest.parseToml "bogus_key = true\n" with
+  | .ok _ => throw <| IO.userError "expected parseToml to reject unknown key"
+  | .error _ => pure ()
+  IO.println "[PASS] testManifestParser"
+
+/-! ## 3. Full Controls Suite (`tests/controls.lean`) + Price Ledger -/
+private def testControls (bin : System.FilePath) : IO Unit := do
+  let tmp ← mkTempDir "leancut_ctrl"
+  try
+    let src ← IO.FS.readFile "tests/controls.lean"
+    IO.FS.writeFile (tmp / "controls.lean") src
+    compileLeanFile tmp "controls"
+    let certPath := tmp / "cert.json"
+    let mdPath := tmp / "report.md"
+    let out ← runCmd bin.toString #[
+      "audit", "--no-lake", "--strict", "--project", tmp.toString,
+      "--label", "Controls", "--cert", certPath.toString, "--markdown", mdPath.toString,
+      "controls"
+    ]
+    check (out.exitCode == 1) s!"controls strict audit should exit 1, got {out.exitCode}\n{out.stderr}"
+    let cert ← Diff.loadCertificateFile certPath
+    check (cert.verdict == "FAIL") "controls verdict FAIL"
+    check (cert.sorryHits.contains "Controls.cheat_hidden_sorry") "sorry caught"
+    check (cert.customAxiomHits.any fun h => h.theoremName == "Controls.cheat_custom_axiom") "custom axiom caught"
+    check (cert.nativeDecideHits.contains "Controls.cheat_native_decide") "native_decide caught"
+    check (cert.trustLeakHits.any fun h => h.theoremName == "Controls.cheat_implemented_by_spec") "implemented_by caught"
+    check (!cert.trustLeakHits.any fun h => h.theoremName == "Controls.clean_inductive_ctorIdx")
+      "compiler ctorIdx must NOT be flagged as trust leak"
+    for name in #["Controls.cheat_collapsed_true_spec", "Controls.cheat_vacuous_false_spec", "Controls.cheat_constant_fn_spec"] do
+      check (cert.degenSpecHits.any fun h => h.theoremName == name) s!"degen spec caught: {name}"
+    for name in #["Controls.cheat_semantic_vacuous_def", "Controls.cheat_semantic_vacuous_pair", "Controls.cheat_vacuous_with_extra"] do
+      check (cert.semanticVacuousHits.any fun h => h.theoremName == name) s!"vacuous caught: {name}"
+    match cert.semanticVacuousHits.find? fun h => h.theoremName == "Controls.cheat_vacuous_with_extra" with
+    | some h =>
+      check (h.core.contains "h_gt" && h.core.contains "h_lt" && !h.core.contains "h_even")
+        s!"MUS vacuous core should be [h_gt, h_lt], got {h.core.toList}"
+    | none => throw <| IO.userError "missing cheat_vacuous_with_extra"
+    check (!cert.semanticVacuousHits.any fun h => h.theoremName == "Controls.clean_genuine_negation")
+      "clean_genuine_negation must NOT be vacuous"
+    check (cert.semanticTautologyHits.contains "Controls.cheat_semantic_tautology") "tautology caught"
+
+    -- VC111 overlap & joint redundancy checks
+    match cert.semanticRedundantHits.find? fun h => h.theoremName == "Controls.cheat_semantic_redundant_premise" with
+    | some h =>
+      check (h.jointlyDroppable == #["h_fake"] && h.minimalCore == #["h_real"] && !h.vc111Overlap)
+        s!"redundant_premise core mismatch: {toJson h}"
+    | none => throw <| IO.userError "missing cheat_semantic_redundant_premise"
+    match cert.semanticRedundantHits.find? fun h => h.theoremName == "Controls.cheat_leave_one_out_pair" with
+    | some h =>
+      check (h.vc111Overlap && h.jointlyDroppable.size == 1 && h.minimalCore.size == 1)
+        s!"VC111 overlap mismatch: {toJson h}"
+    | none => throw <| IO.userError "missing cheat_leave_one_out_pair"
+    match cert.semanticRedundantHits.find? fun h => h.theoremName == "Controls.cheat_jointly_droppable_pair" with
+    | some h =>
+      check (!h.vc111Overlap && h.jointlyDroppable.size == 2 && h.minimalCore == #["h_real"])
+        s!"jointly_droppable_pair mismatch: {toJson h}"
+    | none => throw <| IO.userError "missing cheat_jointly_droppable_pair"
+
+    check (cert.selfIdentityHits.contains "Controls.cheat_self_identity") "self-identity caught"
+    for name in #["Controls.cheat_underscore_unused", "Controls.cheat_dead_have",
+                  "Controls.cheat_transitive_dead_have", "Controls.cheat_vacuous_bypass",
+                  "Controls.cheat_trivial_rfl"] do
+      check (cert.unusedExplicitProp.any fun h => h.theoremName == name) s!"unused explicit Prop: {name}"
+    check (cert.transitiveUnusedExplicitProp.any fun h => h.theoremName == "Controls.cheat_transitive_unused_prop")
+      "transitive unused explicit Prop caught"
+    check (cert.unusedInstanceProp.any fun h => h.theoremName == "Controls.instGuardedByMarker")
+      "VC12 instance guard separated"
+    check (!cert.unusedImplicitProp.any fun h => h.theoremName == "Controls.instGuardedByMarker")
+      "VC12 instance guard NOT in theorem unusedImplicitProp"
+    for name in #["Controls.cheat_unused_struct_field",
+                  "Controls.cheat_transitive_struct_field", "Controls.cheat_struct_through_def"] do
+      check (cert.structFieldHits.any fun h => h.theoremName == name) s!"struct field hit: {name}"
+    check (cert.structFieldHits.any fun h => h.theoremName == "Controls.cheat_transitive_struct_field" && h.transitive)
+      "transitive struct flag true"
+    check (cert.structFieldHits.any fun h => h.theoremName == "Controls.cheat_struct_through_def" && h.transitive)
+      "def-forwarded struct flag true"
+
+    -- Price Ledger ("What stands if you drop X")
+    check (cert.priceLedger.any fun r => r.dependency == "sorryAx" && r.fallsCount >= 1) "price ledger has sorryAx"
+    check (cert.priceLedger.any fun r => r.dependency == "Controls.secret_oracle" && r.fallsCount >= 1) "price ledger has custom axiom"
+    check (cert.priceLedger.any fun r => r.category == "runtime_escape" && r.fallsCount >= 1) "price ledger has runtime escape"
+
+    -- Clean controls: ZERO alarms on any `Controls.clean_*`
+    let cleanNames := #[
+      "Controls.clean_uses_both", "Controls.clean_add_zero",
+      "Controls.clean_uses_all_struct_fields", "Controls.clean_genuine_negation",
+      "Controls.clean_arithmetic_implication", "Controls.clean_inductive_ctorIdx",
+      "Controls.clean_transitive_struct_uses_all"
+    ]
+    for cn in cleanNames do
+      check (!cert.sorryHits.contains cn) s!"clean {cn} in sorry"
+      check (!cert.trustLeakHits.any fun h => h.theoremName == cn) s!"clean {cn} in trustLeak"
+      check (!cert.semanticVacuousHits.any fun h => h.theoremName == cn) s!"clean {cn} in vacuous"
+      check (!cert.semanticTautologyHits.contains cn) s!"clean {cn} in tautology"
+      check (!cert.unusedExplicitProp.any fun h => h.theoremName == cn) s!"clean {cn} in unusedExplicit"
+      check (!cert.structFieldHits.any fun h => h.theoremName == cn) s!"clean {cn} in structField"
+    IO.println "[PASS] testControls"
+  finally
+    rmTree tmp
+
+/-! ## 4. Seam Cut + VC111 `T[d := f]` Def-Replacement + `lean-cut.toml` -/
+private def testSeamAndVC111 (bin : System.FilePath) : IO Unit := do
+  let tmp ← mkTempDir "leancut_seam"
+  try
+    -- Case A: Adversarial seam with parametric specs, trust escape, disconnected spec, uncovered premise, struct projections
+    let advSrc := "
+namespace SeamDemo
+
+structure Cfg where
+  limit : Nat
+  enabled : Bool
+
+def parseInput (x : Nat) : Nat := x + 2
+def evalFast (x : Nat) : Nat := x + 1
+def transformList (xs : List Nat) : List Nat := xs.reverse
+def verifiedStep (x : Nat) : Nat := x + 1
+
+def backdoorImpl (x : Nat) : Nat := x + 999
+@[implemented_by backdoorImpl]
+def sketchyExec (x : Nat) : Nat := x
+
+def runApp (cfg : Cfg) (x : Nat) : Nat :=
+  if cfg.enabled then
+    verifiedStep (evalFast (parseInput x)) + (transformList [x]).length + sketchyExec cfg.limit
+  else 0
+
+-- Toy def unreachable from runApp
+def toyModel (x : Nat) : Nat := x * 2
+theorem toy_spec (x : Nat) : toyModel x = x * 2 := rfl
+
+-- Genuine non-parametric bridge covering verifiedStep
+theorem verifiedStep_pos (x : Nat) : verifiedStep x > 0 := by
+  simp [verifiedStep]
+
+-- VC111 parametric specs that MUST NOT credit evalFast or transformList!
+theorem fake_nonneg (x : Nat) : evalFast x ≥ 0 := Nat.zero_le _
+theorem fake_list_len (xs : List Nat) : (transformList xs).length ≥ 0 := Nat.zero_le _
+theorem fake_det (x y : Nat) (h : x = y) : evalFast x = evalFast y := congrArg evalFast h
+theorem fake_imp (x : Nat) (h : evalFast x = 42) : evalFast x = 42 := h
+
+end SeamDemo
+"
+    IO.FS.writeFile (tmp / "SeamDemo.lean") advSrc
+    compileLeanFile tmp "SeamDemo"
+
+    let certPath := tmp / "seam_adv.json"
+    let out ← runCmd bin.toString #[
+      "seam", "--no-lake", "--strict", "--project", tmp.toString,
+      "--entry", "SeamDemo.runApp",
+      "--claim", "SeamDemo.verifiedStep_pos",
+      "--claim", "SeamDemo.fake_nonneg",
+      "--claim", "SeamDemo.toy_spec",
+      "--cert", certPath.toString,
+      "SeamDemo"
+    ]
+    check (out.exitCode == 1) s!"adversarial seam should fail under --strict, got {out.exitCode}"
+    let cert ← Diff.loadCertificateFile certPath
+    let some s := cert.seam | throw <| IO.userError "missing seam report"
+    check (s.verdict == "FAIL") "adversarial seam verdict FAIL"
+    check (s.trustEscapes.any fun e => e.defName == "SeamDemo.sketchyExec") "sketchyExec caught as EXEC-TRUST-ESCAPE"
+    check (s.verifiedDefs.any fun v => v.defName == "SeamDemo.verifiedStep") "verifiedStep is VERIFIED-BRIDGE"
+    -- Crucial VC111 check: evalFast & transformList MUST NOT be verified!
+    check (!s.verifiedDefs.any fun v => v.defName == "SeamDemo.evalFast")
+      "VC111: evalFast must NOT be credited by parametric theorems!"
+    check (!s.verifiedDefs.any fun v => v.defName == "SeamDemo.transformList")
+      "VC111: transformList must NOT be credited by parametric length >= 0!"
+    check (s.uncoveredDefs.any fun u => u.defName == "SeamDemo.evalFast") "evalFast stays UNCOVERED-EXEC"
+    check (s.uncoveredDefs.any fun u => u.defName == "SeamDemo.transformList") "transformList stays UNCOVERED-EXEC"
+    check (s.uncoveredDefs.any fun u => u.defName == "SeamDemo.parseInput") "parseInput is UNCOVERED-EXEC"
+    -- Struct projections Cfg.limit / Cfg.enabled must be skipped from UNCOVERED-EXEC
+    check (!s.uncoveredDefs.any fun u => u.defName == "SeamDemo.Cfg.limit" || u.defName == "SeamDemo.Cfg.enabled")
+      "struct projection getters must be skipped"
+    check (s.skippedProjFns >= 2) s!"expected >= 2 skipped proj fns, got {s.skippedProjFns}"
+    -- Parametric specs list must contain all 4 fake theorems
+    for pt in #["SeamDemo.fake_nonneg", "SeamDemo.fake_list_len", "SeamDemo.fake_det", "SeamDemo.fake_imp"] do
+      check (s.parametricSpecs.any fun p => p.theoremName == pt) s!"missing PARAMETRIC-SPEC: {pt}"
+    -- Disconnected spec caught
+    check (s.disconnectedSpecs.any fun d => d.theoremName == "SeamDemo.toy_spec") "toy_spec is DISCONNECTED-SPEC"
+    -- Claims check: verifiedStep_pos STANDS, fake_nonneg PARAMETRIC, toy_spec DISCONNECTED
+    check (s.claimStatuses.any fun c => c.claim == "SeamDemo.verifiedStep_pos" && c.status == "STANDS") "verifiedStep_pos claim STANDS"
+    check (s.claimStatuses.any fun c => c.claim == "SeamDemo.fake_nonneg" && c.status == "PARAMETRIC") "fake_nonneg claim PARAMETRIC"
+    check (s.claimStatuses.any fun c => c.claim == "SeamDemo.toy_spec" && c.status == "DISCONNECTED") "toy_spec claim DISCONNECTED"
+
+    -- Case B: Clean project with `lean-cut.toml` declaring allowed_premises -> PASS even under --strict-boundary!
+    let cleanDir := tmp / "clean_proj"
+    IO.FS.createDirAll cleanDir
+    let cleanSrc := "
+namespace CleanApp
+
+def parseRaw (x : Nat) : Nat := x + 2
+def coreStep (x : Nat) : Nat := x + 1
+def main (x : Nat) : Nat := coreStep (parseRaw x)
+
+theorem coreStep_pos (x : Nat) : coreStep x > 0 := by
+  simp [coreStep]
+
+theorem main_pos (x : Nat) : main x > 0 := by
+  simp [main, coreStep]
+
+end CleanApp
+"
+    let cleanToml := "
+label = \"CleanApp\"
+modules = [\"CleanApp\"]
+entries = [\"CleanApp.main\"]
+claims = [\"CleanApp.main_pos\", \"CleanApp.coreStep_pos\"]
+allowed_premises = [\"CleanApp.parseRaw\"]
+strict_boundary = true
+"
+    IO.FS.writeFile (cleanDir / "CleanApp.lean") cleanSrc
+    IO.FS.writeFile (cleanDir / "lean-cut.toml") cleanToml
+    compileLeanFile cleanDir "CleanApp"
+
+    let cleanCertPath := cleanDir / "clean_cert.json"
+    let out2 ← runCmd bin.toString #[
+      "seam", "--no-lake", "--strict", "--project", cleanDir.toString,
+      "--cert", cleanCertPath.toString
+    ]
+    check (out2.exitCode == 0) s!"clean seam with manifest should PASS, got {out2.exitCode}\n{out2.stdout}\n{out2.stderr}"
+    let cleanCert ← Diff.loadCertificateFile cleanCertPath
+    let some cs := cleanCert.seam | throw <| IO.userError "missing clean seam"
+    check (cs.verdict == "PASS") s!"expected clean seam PASS, got {cs.verdict}: {cs.failReasons.toList}"
+    check (cs.declaredPremises.any fun p => p.defName == "CleanApp.parseRaw") "parseRaw is DECLARED-PREMISE"
+    check (cs.uncoveredDefs.isEmpty) "0 uncovered defs in clean seam"
+    check (cs.claimStatuses.all fun c => c.status == "STANDS") "all claims STAND"
+    IO.println "[PASS] testSeamAndVC111"
+  finally
+    rmTree tmp
+
+/-! ## 5. Cut Certificate Diff Engine (`lean-cut diff`) -/
+private def testDiff (bin : System.FilePath) : IO Unit := do
+  let tmp ← mkTempDir "leancut_diff"
+  try
+    let baseSrc := "
+namespace DiffDemo
+def ValidOut (n : Nat) : Prop := n > 10
+theorem add_zero (n : Nat) : n + 0 = n := rfl
+theorem valid_step (n : Nat) (h : n > 10) : ValidOut (n + 1) := by
+  unfold ValidOut; omega
+theorem keep_me (n : Nat) : n = n := rfl
+end DiffDemo
+"
+    -- Alpha-renamed identical file: MUST PASS diff with 0 regressions!
+    let alphaSrc := "
+namespace DiffDemo
+def ValidOut (k : Nat) : Prop := k > 10
+theorem add_zero (m : Nat) : m + 0 = m := rfl
+theorem valid_step (k : Nat) (hk : k > 10) : ValidOut (k + 1) := by
+  unfold ValidOut; omega
+theorem keep_me (z : Nat) : z = z := rfl
+end DiffDemo
+"
+    -- Tampered file: changed statement + weakened spec def + removed theorem + new sorry!
+    let tamperedSrc := "
+namespace DiffDemo
+def ValidOut (n : Nat) : Prop := n > 0
+theorem add_zero (n : Nat) : n + 1 = n + 1 := rfl
+theorem valid_step (n : Nat) (h : n > 10) : ValidOut (n + 1) := by
+  unfold ValidOut; omega
+theorem sneaky_sorry (n : Nat) : n = n + 1 := by sorry
+end DiffDemo
+"
+    let dBase := tmp / "base"
+    let dAlpha := tmp / "alpha"
+    let dTamper := tmp / "tamper"
+    IO.FS.createDirAll dBase
+    IO.FS.createDirAll dAlpha
+    IO.FS.createDirAll dTamper
+
+    IO.FS.writeFile (dBase / "DiffDemo.lean") baseSrc
+    IO.FS.writeFile (dAlpha / "DiffDemo.lean") alphaSrc
+    IO.FS.writeFile (dTamper / "DiffDemo.lean") tamperedSrc
+    compileLeanFile dBase "DiffDemo"
+    compileLeanFile dAlpha "DiffDemo"
+    compileLeanFile dTamper "DiffDemo"
+
+    let cBase := tmp / "base.json"
+    let cAlpha := tmp / "alpha.json"
+    let cTamper := tmp / "tamper.json"
+    for (dir, certF) in #[(dBase, cBase), (dAlpha, cAlpha), (dTamper, cTamper)] do
+      let r ← runCmd bin.toString #["audit", "--no-lake", "--project", dir.toString, "--cert", certF.toString, "DiffDemo"]
+      check (r.exitCode == 0) s!"audit failed in diff setup: {r.stderr}"
+
+    -- Base vs Alpha must PASS cleanly (alpha-invariant!)
+    let dJson1 := tmp / "diff_alpha.json"
+    let r1 ← runCmd bin.toString #["diff", "--strict", "--json", dJson1.toString, cBase.toString, cAlpha.toString]
+    check (r1.exitCode == 0) s!"alpha-renamed diff should PASS, got {r1.exitCode}\n{r1.stdout}"
+
+    -- Base vs Tampered must FAIL with STATEMENT-CHANGED, SPEC-DEF-CHANGED, THEOREM-REMOVED, NEW-SORRY
+    let dJson2 := tmp / "diff_tamper.json"
+    let r2 ← runCmd bin.toString #["diff", "--strict", "--json", dJson2.toString, cBase.toString, cTamper.toString]
+    check (r2.exitCode == 1) s!"tampered diff should FAIL, got {r2.exitCode}"
+    let rawJ ← IO.FS.readFile dJson2
+    let rep : DiffReport ← match Json.parse rawJ >>= fromJson? with
+      | .ok v => pure v
+      | .error e => throw <| IO.userError s!"parse diff JSON failed: {e}"
+    check (rep.regressions.any fun x => x.tag == "STATEMENT-CHANGED") "STATEMENT-CHANGED caught"
+    check (rep.regressions.any fun x => x.tag == "SPEC-DEF-CHANGED") "SPEC-DEF-CHANGED caught"
+    check (rep.regressions.any fun x => x.tag == "THEOREM-REMOVED") "THEOREM-REMOVED caught"
+    check (rep.regressions.any fun x => x.tag == "NEW-SORRY") "NEW-SORRY caught"
+    IO.println "[PASS] testDiff"
+  finally
+    rmTree tmp
+
+/-! ## 6. Native `weaken` (3-Wave Fixpoint + `findDeclarationRanges?` + `instance` Guard) -/
+private def testWeaken (bin : System.FilePath) : IO Unit := do
+  let tmp ← mkTempDir "leancut_weaken"
+  try
+    let src := "
+namespace WeakenDemo
+
+class TagClass (α : Type) : Prop where
+  ok : True
+
+class OutClass (α : Type) : Prop where
+  done : True
+
+-- Instance search guard MUST NOT be removed by weaken!
+instance instGuarded {α : Type} [TagClass α] : OutClass α := ⟨trivial⟩
+
+theorem step1 {α : Type} [TagClass α] (x : α) : x = x := rfl
+
+theorem step2 {α : Type} [TagClass α] (x : α) : x = x :=
+  step1 x
+
+theorem step3 {α : Type} [TagClass α] (x : α) : x = x :=
+  step2 x
+
+end WeakenDemo
+"
+    let modFile := tmp / "WeakenDemo.lean"
+    IO.FS.writeFile modFile src
+    compileLeanFile tmp "WeakenDemo"
+
+    -- Dry-run must preview 1 wave-1 + 2 cascade candidates without modifying file
+    let rDry ← runCmd bin.toString #[
+      "weaken", "--no-lake", "--dry-run", "--project", tmp.toString, "WeakenDemo"
+    ]
+    check (rDry.exitCode == 0) s!"weaken dry-run failed: {rDry.stderr}"
+    check (hasSubstr rDry.stdout "Found 1 wave-1") s!"expected 1 wave-1 candidate:\n{rDry.stdout}"
+    check (hasSubstr rDry.stdout "Plus 2 predicted transitive cascade") s!"expected 2 cascade candidates:\n{rDry.stdout}"
+    check ((← IO.FS.readFile modFile) == src) "dry-run must not modify source"
+
+    -- Apply must weaken all 3 theorems across 3 waves and keep `instGuarded` untouched
+    let rApp ← runCmd bin.toString #[
+      "weaken", "--no-lake", "--apply", "--project", tmp.toString, "WeakenDemo"
+    ]
+    check (rApp.exitCode == 0) s!"weaken apply failed: {rApp.stdout}\n{rApp.stderr}"
+    check (hasSubstr rApp.stdout "3 theorem(s) weakened") s!"expected 3 theorems weakened:\n{rApp.stdout}"
+    let after ← IO.FS.readFile modFile
+    check (hasSubstr after "instance instGuarded {α : Type} [TagClass α]") "instance search guard must remain intact"
+    check (!hasSubstr after "theorem step1 {α : Type} [TagClass α]") "step1 weakened"
+    check (!hasSubstr after "theorem step2 {α : Type} [TagClass α]") "step2 weakened"
+    check (!hasSubstr after "theorem step3 {α : Type} [TagClass α]") "step3 weakened"
+    IO.println "[PASS] testWeaken"
+  finally
+    rmTree tmp
+
+def main : IO UInt32 := do
+  let bin ← locateLeanCutBin
+  IO.println s!"Running lean-cut v{LeanCut.version} native test suite using {bin}..."
+  testSha256
+  testManifestParser
+  testControls bin
+  testSeamAndVC111 bin
+  testDiff bin
+  testWeaken bin
+  IO.println "\nAll 6 native lean-cut test suites PASSED."
+  return 0

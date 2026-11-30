@@ -1,0 +1,183 @@
+import Lean
+import LeanCut.Types
+
+open Lean
+
+namespace LeanCut.Diff
+
+private def toSet (xs : Array String) : Std.HashSet String :=
+  xs.foldl (·.insert ·) {}
+
+private def setDiffSorted (a b : Std.HashSet String) : Array String :=
+  let arr := a.toList.toArray.filter fun x => !b.contains x
+  arr.qsort (· < ·)
+
+private def setInterSorted (a b : Std.HashSet String) : Array String :=
+  let arr := a.toList.toArray.filter fun x => b.contains x
+  arr.qsort (· < ·)
+
+def compareCertificates (base head : AuditResult)
+    (allowTypeChange : Bool := false) (allowRemoved : Bool := false)
+    (allowBvDecide : Bool := false) (blowupFactor : Nat := 5) : DiffReport := Id.run do
+  let mut regressions : Array DiffItem := #[]
+  let mut warnings : Array DiffItem := #[]
+  let mut improvements : Array DiffItem := #[]
+
+  let mut failSets : Array (String × Std.HashSet String × Std.HashSet String) := #[
+    ("NEW-SORRY", toSet base.sorryHits, toSet head.sorryHits),
+    ("NEW-CUSTOM-AXIOM", toSet (base.customAxiomHits.map (·.theoremName)), toSet (head.customAxiomHits.map (·.theoremName))),
+    ("NEW-NATIVE-DECIDE", toSet base.nativeDecideHits, toSet head.nativeDecideHits),
+    ("NEW-TRUST-LEAK", toSet (base.trustLeakHits.map (·.theoremName)), toSet (head.trustLeakHits.map (·.theoremName))),
+    ("NEW-DEGEN-SPEC", toSet (base.degenSpecHits.map (·.theoremName)), toSet (head.degenSpecHits.map (·.theoremName))),
+    ("NEW-SEMANTIC-VACUOUS", toSet (base.semanticVacuousHits.map (·.theoremName)), toSet (head.semanticVacuousHits.map (·.theoremName))),
+    ("NEW-TAUTOLOGY", toSet base.semanticTautologyHits, toSet head.semanticTautologyHits),
+    ("NEW-REDUNDANT-PROP", toSet (base.semanticRedundantHits.map (·.theoremName)), toSet (head.semanticRedundantHits.map (·.theoremName))),
+    ("NEW-UNUSED-PROP", toSet (base.unusedExplicitProp.map (·.theoremName)), toSet (head.unusedExplicitProp.map (·.theoremName))),
+    ("NEW-TRANSITIVE-UNUSED-PROP", toSet (base.transitiveUnusedExplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedExplicitProp.map (·.theoremName)))
+  ]
+  if !allowBvDecide then
+    failSets := failSets.push ("NEW-BV-DECIDE", toSet base.bvDecideHits, toSet head.bvDecideHits)
+
+  for (tag, bs, hs) in failSets do
+    for t in setDiffSorted hs bs do
+      regressions := regressions.push { tag := tag, detail := displayName t }
+
+  let fixSets : Array (String × Std.HashSet String × Std.HashSet String) := #[
+    ("FIXED-SORRY", toSet base.sorryHits, toSet head.sorryHits),
+    ("FIXED-UNUSED-PROP", toSet (base.unusedExplicitProp.map (·.theoremName)), toSet (head.unusedExplicitProp.map (·.theoremName))),
+    ("FIXED-TRANSITIVE-UNUSED-PROP", toSet (base.transitiveUnusedExplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedExplicitProp.map (·.theoremName))),
+    ("FIXED-TYPECLASS", toSet (base.unusedImplicitProp.map (·.theoremName)), toSet (head.unusedImplicitProp.map (·.theoremName))),
+    ("FIXED-TRANSITIVE-TYPECLASS", toSet (base.transitiveUnusedImplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedImplicitProp.map (·.theoremName)))
+  ]
+  for (tag, bs, hs) in fixSets do
+    for t in setDiffSorted bs hs do
+      improvements := improvements.push { tag := tag, detail := displayName t }
+
+  let warnSets : Array (String × Std.HashSet String × Std.HashSet String) := #[
+    ("NEW-SELF-IDENTITY", toSet base.selfIdentityHits, toSet head.selfIdentityHits),
+    ("NEW-UNUSED-TYPECLASS", toSet (base.unusedImplicitProp.map (·.theoremName)), toSet (head.unusedImplicitProp.map (·.theoremName))),
+    ("NEW-TRANSITIVE-TYPECLASS", toSet (base.transitiveUnusedImplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedImplicitProp.map (·.theoremName))),
+    ("NEW-UNUSED-STRUCT-FIELD", toSet (base.structFieldHits.map (·.theoremName)), toSet (head.structFieldHits.map (·.theoremName)))
+  ]
+  for (tag, bs, hs) in warnSets do
+    for t in setDiffSorted hs bs do
+      warnings := warnings.push { tag := tag, detail := displayName t }
+
+  -- Seam regressions when both certificates include `seam`
+  match base.seam, head.seam with
+  | some bb, some hb =>
+    let bEsc := toSet (bb.trustEscapes.map (·.defName))
+    let hEsc := toSet (hb.trustEscapes.map (·.defName))
+    for d in setDiffSorted hEsc bEsc do
+      regressions := regressions.push { tag := "NEW-EXEC-TRUST-ESCAPE", detail := displayName d }
+    for d in setDiffSorted bEsc hEsc do
+      improvements := improvements.push { tag := "FIXED-EXEC-TRUST-ESCAPE", detail := displayName d }
+
+    let bParam := toSet (bb.parametricSpecs.map (·.theoremName))
+    let hParam := toSet (hb.parametricSpecs.map (·.theoremName))
+    for t in setDiffSorted hParam bParam do
+      regressions := regressions.push { tag := "NEW-PARAMETRIC-SPEC", detail := displayName t }
+    for t in setDiffSorted bParam hParam do
+      improvements := improvements.push { tag := "FIXED-PARAMETRIC-SPEC", detail := displayName t }
+
+    let bDisc := toSet (bb.disconnectedSpecs.map (·.theoremName))
+    let hDisc := toSet (hb.disconnectedSpecs.map (·.theoremName))
+    for t in setDiffSorted hDisc bDisc do
+      warnings := warnings.push { tag := "NEW-DISCONNECTED-SPEC", detail := displayName t }
+    for t in setDiffSorted bDisc hDisc do
+      improvements := improvements.push { tag := "FIXED-DISCONNECTED-SPEC", detail := displayName t }
+
+    let bUncov := toSet (bb.uncoveredDefs.map (·.defName))
+    let hUncov := toSet (hb.uncoveredDefs.map (·.defName))
+    for d in setDiffSorted hUncov bUncov do
+      warnings := warnings.push { tag := "NEW-UNCOVERED-EXEC", detail := displayName d }
+    for d in setDiffSorted bUncov hUncov do
+      improvements := improvements.push { tag := "COVERED-EXEC", detail := displayName d }
+
+    for cs in hb.claimStatuses do
+      if cs.status != "STANDS" then
+        regressions := regressions.push { tag := "CLAIM-BROKEN", detail := s!"{displayName cs.claim} ({cs.status}: {cs.detail})" }
+
+    if hb.coverageTenths + 1 < bb.coverageTenths then
+      warnings := warnings.push {
+        tag := "BOUNDARY-COVERAGE-DROP"
+        detail := s!"{fmtTenths bb.coverageTenths}% -> {fmtTenths hb.coverageTenths}%"
+      }
+  | _, _ => pure ()
+
+  -- Statement tampering, spec-def drift, removed theorems, blowup regressions
+  let bThms : Std.HashMap String TheoremFingerprint :=
+    base.theoremFingerprints.foldl (fun m t => m.insert t.name t) {}
+  let hThms : Std.HashMap String TheoremFingerprint :=
+    head.theoremFingerprints.foldl (fun m t => m.insert t.name t) {}
+  let bDefs : Std.HashMap String String :=
+    base.defFingerprints.foldl (fun m d => m.insert d.name d.bodySha256) {}
+  let hDefs : Std.HashMap String String :=
+    head.defFingerprints.foldl (fun m d => m.insert d.name d.bodySha256) {}
+
+  let bThmSet := toSet (base.theoremFingerprints.map (·.name))
+  let hThmSet := toSet (head.theoremFingerprints.map (·.name))
+  let removedThms := setDiffSorted bThmSet hThmSet
+  let addedThms := setDiffSorted hThmSet bThmSet
+
+  let mut changedDefs : Std.HashSet String := {}
+  for (dname, hHash) in hDefs.toList do
+    if let some bHash := bDefs[dname]? then
+      if bHash != hHash then
+        changedDefs := changedDefs.insert dname
+
+  for t in removedThms do
+    let item : DiffItem := { tag := "THEOREM-REMOVED", detail := displayName t }
+    if allowRemoved then warnings := warnings.push item else regressions := regressions.push item
+
+  for t in setInterSorted bThmSet hThmSet do
+    let some bt := bThms[t]? | continue
+    let some ht := hThms[t]? | continue
+    if !bt.typeSha256.isEmpty && !ht.typeSha256.isEmpty && bt.typeSha256 != ht.typeSha256 then
+      let item : DiffItem := {
+        tag := "STATEMENT-CHANGED"
+        detail := s!"{displayName t} ({takeStr bt.typeSha256 8} -> {takeStr ht.typeSha256 8})"
+      }
+      if allowTypeChange then warnings := warnings.push item else regressions := regressions.push item
+    else
+      let touched := (ht.specDefs.filter fun d => changedDefs.contains d).qsort (· < ·)
+      if !touched.isEmpty then
+        let touchedDisp := touched.map displayName
+        let item : DiffItem := {
+          tag := "SPEC-DEF-CHANGED"
+          detail := s!"{displayName t} (defs changed: {touchedDisp.toList})"
+        }
+        if allowTypeChange then warnings := warnings.push item else regressions := regressions.push item
+
+    let bRatTenths := (bt.treeNodes * 10) / max 1 bt.dagNodes
+    let hRatTenths := (ht.treeNodes * 10) / max 1 ht.dagNodes
+    if ht.treeNodes >= 5000 && bRatTenths > 0 && hRatTenths >= bRatTenths * blowupFactor then
+      warnings := warnings.push {
+        tag := "BLOWUP-REGRESSION"
+        detail := s!"{displayName t} ({fmtTenths bRatTenths}x -> {fmtTenths hRatTenths}x, tree={ht.treeNodes})"
+      }
+
+  let verdict := if !regressions.isEmpty then "FAIL" else if !warnings.isEmpty then "WARN" else "PASS"
+  return {
+    verdict := verdict
+    baseLabel := base.label
+    headLabel := head.label
+    baseSha256 := base.certificateSha256
+    headSha256 := head.certificateSha256
+    addedTheorems := addedThms.map displayName
+    removedTheorems := removedThms.map displayName
+    regressions := regressions
+    warnings := warnings
+    improvements := improvements
+  }
+
+def loadCertificateFile (path : System.FilePath) : IO AuditResult := do
+  let content ← IO.FS.readFile path
+  match Json.parse content with
+  | .error e => throw <| IO.userError s!"{path}: invalid JSON: {e}"
+  | .ok j =>
+    match fromJson? (α := AuditResult) j with
+    | .error e => throw <| IO.userError s!"{path}: invalid lean-cut certificate: {e}"
+    | .ok cert => pure cert
+
+end LeanCut.Diff
