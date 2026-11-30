@@ -194,6 +194,8 @@ def parseInput (x : Nat) : Nat := x + 2
 def evalFast (x : Nat) : Nat := x + 1
 def transformList (xs : List Nat) : List Nat := xs.reverse
 def verifiedStep (x : Nat) : Nat := x + 1
+def weakBoundFn (x : Nat) : Nat := x + 1
+def zeroStub (_x : Nat) : Nat := 0
 
 def backdoorImpl (x : Nat) : Nat := x + 999
 @[implemented_by backdoorImpl]
@@ -201,7 +203,7 @@ def sketchyExec (x : Nat) : Nat := x
 
 def runApp (cfg : Cfg) (x : Nat) : Nat :=
   if cfg.enabled then
-    verifiedStep (evalFast (parseInput x)) + (transformList [x]).length + sketchyExec cfg.limit
+    verifiedStep (evalFast (parseInput x)) + (transformList [x]).length + weakBoundFn x + sketchyExec cfg.limit
   else 0
 
 -- Toy def unreachable from runApp
@@ -212,11 +214,22 @@ theorem toy_spec (x : Nat) : toyModel x = x * 2 := rfl
 theorem verifiedStep_pos (x : Nat) : verifiedStep x > 0 := by
   simp [verifiedStep]
 
+-- Weak spec that is NOT fully parametric, yet fails to exclude `zeroStub` (SW4 refusal bypass!)
+theorem weak_bound_ok (x : Nat) : weakBoundFn x ≤ x + 100 := by
+  simp [weakBoundFn]
+
+-- Sloppy claim with unused explicit Prop premise (SW3a / U4 MUST reject as FAILED-PREMISES!)
+theorem sloppy_claim (x : Nat) (_h_extra : x > 100) : verifiedStep x > 0 := by
+  simp [verifiedStep]
+
 -- VC111 parametric specs that MUST NOT credit evalFast or transformList!
 theorem fake_nonneg (x : Nat) : evalFast x ≥ 0 := Nat.zero_le _
 theorem fake_list_len (xs : List Nat) : (transformList xs).length ≥ 0 := Nat.zero_le _
 theorem fake_det (x y : Nat) (h : x = y) : evalFast x = evalFast y := congrArg evalFast h
 theorem fake_imp (x : Nat) (h : evalFast x = 42) : evalFast x = 42 := h
+-- Conjunctive piggybacking: evalFast is dead here (`T -> ∀ f, T[evalFast := f]`), while verifiedStep is real!
+theorem fake_conjunctive (x : Nat) : evalFast x = evalFast x ∧ verifiedStep x > 0 :=
+  ⟨rfl, verifiedStep_pos x⟩
 
 end SeamDemo
 "
@@ -230,6 +243,9 @@ end SeamDemo
       "--claim", "SeamDemo.verifiedStep_pos",
       "--claim", "SeamDemo.fake_nonneg",
       "--claim", "SeamDemo.toy_spec",
+      "--claim", "SeamDemo.sloppy_claim",
+      "--refusal", "SeamDemo.weakBoundFn := SeamDemo.zeroStub",
+      "--refusal", "SeamDemo.verifiedStep := SeamDemo.zeroStub",
       "--cert", certPath.toString,
       "SeamDemo"
     ]
@@ -239,9 +255,9 @@ end SeamDemo
     check (s.verdict == "FAIL") "adversarial seam verdict FAIL"
     check (s.trustEscapes.any fun e => e.defName == "SeamDemo.sketchyExec") "sketchyExec caught as EXEC-TRUST-ESCAPE"
     check (s.verifiedDefs.any fun v => v.defName == "SeamDemo.verifiedStep") "verifiedStep is VERIFIED-BRIDGE"
-    -- Crucial VC111 check: evalFast & transformList MUST NOT be verified!
+    -- Crucial VC111 check: evalFast & transformList MUST NOT be verified (even via conjunctive piggybacking)!
     check (!s.verifiedDefs.any fun v => v.defName == "SeamDemo.evalFast")
-      "VC111: evalFast must NOT be credited by parametric theorems!"
+      "VC111: evalFast must NOT be credited by parametric or conjunctive-piggyback theorems!"
     check (!s.verifiedDefs.any fun v => v.defName == "SeamDemo.transformList")
       "VC111: transformList must NOT be credited by parametric length >= 0!"
     check (s.uncoveredDefs.any fun u => u.defName == "SeamDemo.evalFast") "evalFast stays UNCOVERED-EXEC"
@@ -251,17 +267,24 @@ end SeamDemo
     check (!s.uncoveredDefs.any fun u => u.defName == "SeamDemo.Cfg.limit" || u.defName == "SeamDemo.Cfg.enabled")
       "struct projection getters must be skipped"
     check (s.skippedProjFns >= 2) s!"expected >= 2 skipped proj fns, got {s.skippedProjFns}"
-    -- Parametric specs list must contain all 4 fake theorems
-    for pt in #["SeamDemo.fake_nonneg", "SeamDemo.fake_list_len", "SeamDemo.fake_det", "SeamDemo.fake_imp"] do
+    -- Parametric specs list must contain all 5 fake theorems (including conjunctive piggybacking!)
+    for pt in #["SeamDemo.fake_nonneg", "SeamDemo.fake_list_len", "SeamDemo.fake_det",
+                "SeamDemo.fake_imp", "SeamDemo.fake_conjunctive"] do
       check (s.parametricSpecs.any fun p => p.theoremName == pt) s!"missing PARAMETRIC-SPEC: {pt}"
     -- Disconnected spec caught
     check (s.disconnectedSpecs.any fun d => d.theoremName == "SeamDemo.toy_spec") "toy_spec is DISCONNECTED-SPEC"
-    -- Claims check: verifiedStep_pos STANDS, fake_nonneg PARAMETRIC, toy_spec DISCONNECTED
+    -- Claims check: verifiedStep_pos STANDS, fake_nonneg PARAMETRIC, toy_spec DISCONNECTED, sloppy_claim FAILED-PREMISES
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.verifiedStep_pos" && c.status == "STANDS") "verifiedStep_pos claim STANDS"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.fake_nonneg" && c.status == "PARAMETRIC") "fake_nonneg claim PARAMETRIC"
     check (s.claimStatuses.any fun c => c.claim == "SeamDemo.toy_spec" && c.status == "DISCONNECTED") "toy_spec claim DISCONNECTED"
+    check (s.claimStatuses.any fun c => c.claim == "SeamDemo.sloppy_claim" && c.status == "FAILED-PREMISES") "sloppy_claim FAILED-PREMISES"
+    -- SW4 Refusals check: weakBoundFn := zeroStub BYPASSED, verifiedStep := zeroStub HELD
+    check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.weakBoundFn" && r.status == "BYPASSED")
+      "SW4 refusal weakBoundFn := zeroStub must be BYPASSED"
+    check (s.refusalStatuses.any fun r => r.targetDef == "SeamDemo.verifiedStep" && r.status == "HELD")
+      "SW4 refusal verifiedStep := zeroStub must be HELD"
 
-    -- Case B: Clean project with `lean-cut.toml` declaring allowed_premises -> PASS even under --strict-boundary!
+    -- Case B: Clean project with `lean-cut.toml` declaring allowed_premises + SW4 refusal -> PASS even under --strict-boundary!
     let cleanDir := tmp / "clean_proj"
     IO.FS.createDirAll cleanDir
     let cleanSrc := "
@@ -269,6 +292,7 @@ namespace CleanApp
 
 def parseRaw (x : Nat) : Nat := x + 2
 def coreStep (x : Nat) : Nat := x + 1
+def zeroStub (_x : Nat) : Nat := 0
 def main (x : Nat) : Nat := coreStep (parseRaw x)
 
 theorem coreStep_pos (x : Nat) : coreStep x > 0 := by
@@ -284,6 +308,7 @@ label = \"CleanApp\"
 modules = [\"CleanApp\"]
 entries = [\"CleanApp.main\"]
 claims = [\"CleanApp.main_pos\", \"CleanApp.coreStep_pos\"]
+refusals = [\"CleanApp.coreStep := CleanApp.zeroStub\"]
 allowed_premises = [\"CleanApp.parseRaw\"]
 strict_boundary = true
 "
@@ -303,6 +328,7 @@ strict_boundary = true
     check (cs.declaredPremises.any fun p => p.defName == "CleanApp.parseRaw") "parseRaw is DECLARED-PREMISE"
     check (cs.uncoveredDefs.isEmpty) "0 uncovered defs in clean seam"
     check (cs.claimStatuses.all fun c => c.status == "STANDS") "all claims STAND"
+    check (cs.refusalStatuses.all fun r => r.status == "HELD") "all SW4 refusals HELD"
     IO.println "[PASS] testSeamAndVC111"
   finally
     rmTree tmp

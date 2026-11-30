@@ -17,6 +17,7 @@ Common options (audit / seam):
   --manifest FILE        Path to lean-cut.toml seam manifest (auto-detected in --project for `seam`)
   --entry DEF            Execution entrypoint def (repeatable; auto-detects `main` if omitted)
   --claim THM            Declared claim theorem (repeatable)
+  --refusal SPEC         SW4 refusal counterexample `TargetDef := BadStubDef` (repeatable)
   --allow-premise DEF    Declare an unverified seam premise (repeatable)
   --allow-escape DEF     Explicitly acknowledge a reachable trust escape (repeatable)
   --strict-boundary      Treat uncovered exec defs, disconnected specs, and parametric specs as FAIL
@@ -57,6 +58,7 @@ private structure CliArgs where
   leanPath : Option String := none
   entries : Array String := #[]
   claims : Array String := #[]
+  refusals : Array String := #[]
   allowedPremises : Array String := #[]
   allowedEscapes : Array String := #[]
   allowedAxioms : Array String := #[]
@@ -86,6 +88,7 @@ private def parseFlags (args : List String) : Except String CliArgs := do
     | "--lean-path" :: v :: rest => loop rest { acc with leanPath := some v }
     | "--entry" :: v :: rest => loop rest { acc with entries := acc.entries.push v }
     | "--claim" :: v :: rest => loop rest { acc with claims := acc.claims.push v }
+    | "--refusal" :: v :: rest => loop rest { acc with refusals := acc.refusals.push v }
     | "--allow-premise" :: v :: rest => loop rest { acc with allowedPremises := acc.allowedPremises.push v }
     | "--allow-escape" :: v :: rest => loop rest { acc with allowedEscapes := acc.allowedEscapes.push v }
     | "--allow-axiom" :: v :: rest => loop rest { acc with allowedAxioms := acc.allowedAxioms.push v }
@@ -137,6 +140,7 @@ private unsafe def cmdAuditOrSeam (isSeam : Bool) (rawArgs : List String) : IO U
   let label := cli.label.getD (m.label.getD (String.intercalate ", " modules.toList))
   let entries := if !cli.entries.isEmpty then cli.entries else m.entries
   let claims := m.claims ++ cli.claims
+  let refusals := m.refusals ++ cli.refusals
   let allowedPremises := m.allowedPremises ++ cli.allowedPremises
   let allowedEscapes := m.allowedEscapes ++ cli.allowedEscapes
   let allowedAxioms := m.allowedAxioms ++ cli.allowedAxioms
@@ -155,9 +159,10 @@ private unsafe def cmdAuditOrSeam (isSeam : Bool) (rawArgs : List String) : IO U
     allowedAxioms := allowedAxioms
   }
 
-  let runSeam := isSeam || !entries.isEmpty || !claims.isEmpty || manifestOpt.isSome
+  let runSeam := isSeam || !entries.isEmpty || !claims.isEmpty || !refusals.isEmpty || manifestOpt.isSome
   if runSeam then
-    let seamRep ← Seam.analyzeSeam extracted res entries claims allowedPremises allowedEscapes
+    let seamRep ← Seam.analyzeSeam extracted res entries claims refusals allowedPremises allowedEscapes
+      (allowBvDecide := allowBv) (allowNativeDecide := allowNative)
       (strictBoundary := strictBoundary) (runParametricCheck := !cli.noSemantic)
     res := { res with seam := some seamRep }
 

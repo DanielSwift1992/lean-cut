@@ -40,16 +40,27 @@ private def resolveEntries (allDefNames : Array String) (requested : Array Strin
 private def matchesAllowedList (name : String) (allowed : Array String) : Bool :=
   allowed.any fun a => name == a || name.endsWith ("." ++ a)
 
-/-- Compute the execution-to-proof Seam Cut (SW1–SW3b / BookCourt / VC111 `T[d := f]`):
+private def parseRefusalSpec (raw : String) : Option (String × String) :=
+  match raw.splitOn ":=" with
+  | [lhs, rhs] =>
+    let l := trimStr lhs
+    let r := trimStr rhs
+    if l.isEmpty || r.isEmpty then none else some (l, r)
+  | _ => none
+
+/-- Compute the execution-to-proof Seam Cut (SW1–SW4 / BookCourt / VC111 `T → ∀ f, T[d := f]`):
     - Walks the executable call graph from `entries` (auto-detecting `main` if empty)
     - Skips compiler field-accessor projections (`isProjFn`) from `UNCOVERED-EXEC` while traversing them
-    - Runs kernel-verified VC111 def-replacement (`∀ f, T[d := f]`) so vacuous/parametric
-      theorems (e.g. `eval x = eval x`, `eval x ≥ 0`, `List.length (eval xs) ≥ 0`) NEVER credit `d`
+    - Runs kernel-verified conditional VC111 replacement (`T → ∀ f, T[d := f]`) so vacuous/parametric
+      theorems (including conjunctive piggybacking) NEVER credit `d`
     - Separates `DECLARED-PREMISE` (`allowed_premises` in `lean-cut.toml`) from `UNCOVERED-EXEC`
-    - Verifies every declared theorem in `claims` -/
+    - Verifies every declared theorem in `claims` (including L1 trust boundary + premise precision)
+    - Checks every declared SW4 counterexample in `refusals` (`realDef := badDef`) -/
 def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
     (entries : Array String) (claims : Array String := #[])
+    (refusals : Array String := #[])
     (allowedPremises : Array String := #[]) (allowedEscapes : Array String := #[])
+    (allowBvDecide : Bool := false) (allowNativeDecide : Bool := false)
     (strictBoundary : Bool := false) (runParametricCheck : Bool := true)
     : IO SeamReport := do
   let allDefs := extracted.defs ++ extracted.opaques
@@ -103,17 +114,28 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
   reachable := reachable.qsort (· < ·)
   let reachableSet : Std.HashSet String := reachable.foldl (·.insert ·) {}
 
-  -- 2. Identify Level-1 clean theorems (no sorry, custom axiom, degen spec, vacuous, tautology, self-id)
+  -- 2. Identify Level-1 & premise-clean theorems (SW3a / U4: no trust leak, disallowed compiler axiom,
+  --    sorry, custom axiom, degen spec, vacuous, tautology, self-id, or redundant/unused explicit Prop)
   let mut badL1 : Std.HashSet String := {}
   for s in audit.sorryHits do badL1 := badL1.insert s
   for c in audit.customAxiomHits do badL1 := badL1.insert c.theoremName
+  for t in audit.trustLeakHits do badL1 := badL1.insert t.theoremName
+  if !allowNativeDecide then
+    for n in audit.nativeDecideHits do badL1 := badL1.insert n
+  if !allowBvDecide then
+    for b in audit.bvDecideHits do badL1 := badL1.insert b
   for d in audit.degenSpecHits do badL1 := badL1.insert d.theoremName
   for v in audit.semanticVacuousHits do badL1 := badL1.insert v.theoremName
   for t in audit.semanticTautologyHits do badL1 := badL1.insert t
   for r in thms do
     if r.isSelfIdentityGoal then badL1 := badL1.insert r.name
 
-  let cleanThms := thms.filter fun r => !badL1.contains r.name
+  let mut badPremises : Std.HashSet String := {}
+  for h in audit.semanticRedundantHits do badPremises := badPremises.insert h.theoremName
+  for h in audit.unusedExplicitProp do badPremises := badPremises.insert h.theoremName
+  for h in audit.transitiveUnusedExplicitProp do badPremises := badPremises.insert h.theoremName
+
+  let cleanThms := thms.filter fun r => !badL1.contains r.name && !badPremises.contains r.name
 
   -- Expand Prop spec-defs so `theorem ok : ValidSpec x` finds exec defs inside `ValidSpec`
   let mut propDefClosure : Std.HashMap String (Std.HashSet String) := {}
@@ -250,9 +272,7 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
             unreachableDefs := execRefs.toList.toArray.qsort (· < ·)
           }
 
-  -- 6. Verify declared `claims` from `lean-cut.toml`
-  let thmByName : Std.HashMap String TheoremAudit :=
-    thms.foldl (fun m r => m.insert r.name r) {}
+  -- 6. Verify declared `claims` from `lean-cut.toml` (SW3a / SW3b / U4)
   let allThmNames := thms.map (·.name)
   let mut claimStatuses : Array SeamClaimStatus := #[]
   let mut brokenClaimCount : Nat := 0
@@ -272,7 +292,14 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
           claimStatuses := claimStatuses.push {
             claim := cname
             status := "FAILED-L1"
-            detail := "claim failed Level 1 audit (sorry/axiom/vacuous/tautology/self-identity)"
+            detail := "claim failed Level 1 trust/semantic check (sorry/axiom/trust-leak/vacuous/tautology/self-identity)"
+          }
+        else if badPremises.contains cname then
+          brokenClaimCount := brokenClaimCount + 1
+          claimStatuses := claimStatuses.push {
+            claim := cname
+            status := "FAILED-PREMISES"
+            detail := "claim has unused or semantically redundant explicit Prop hypothesis (SW3a/VC111)"
           }
         else
           let rawRefs := thmExecTargets.getD cname {}
@@ -283,7 +310,7 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
             claimStatuses := claimStatuses.push {
               claim := cname
               status := "PARAMETRIC"
-              detail := "VC111: theorem holds for arbitrary replacement f of its exec def(s)"
+              detail := "VC111: T -> forall f, T[d := f] proved for its exec def(s)"
             }
           else if !rawRefs.isEmpty && !resolvedEntries.isEmpty && reachNonParam.isEmpty then
             brokenClaimCount := brokenClaimCount + 1
@@ -293,16 +320,88 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
               detail := "claim does not cover any exec def reachable from entrypoints"
             }
           else
-            let extra :=
-              match thmByName[cname]? with
-              | some r =>
-                if !r.unusedPropBinders.isEmpty then s!" (warning: unused Prop {r.unusedPropBinders.toList})"
-                else ""
-              | none => ""
             claimStatuses := claimStatuses.push {
               claim := cname
               status := "STANDS"
-              detail := s!"verified over {reachNonParam.length} reachable exec def(s){extra}"
+              detail := s!"verified over {reachNonParam.length} reachable exec def(s)"
+            }
+
+  -- 7. Verify declared SW4 `refusals` (`realDef := badDef` nearby incompatible constructions)
+  let mut refusalStatuses : Array SeamRefusalStatus := #[]
+  let mut failedRefusalCount : Nat := 0
+  for rawRef in refusals do
+    match parseRefusalSpec rawRef with
+    | none =>
+      failedRefusalCount := failedRefusalCount + 1
+      refusalStatuses := refusalStatuses.push {
+        targetDef := rawRef
+        badDef := ""
+        status := "INVALID"
+        bypassedTheorems := #[]
+        detail := "expected format `TargetDef := BadStubDef`"
+      }
+    | some (reqReal, reqBad) =>
+      let (resReal, missReal) := resolveNames allDefNames #[reqReal]
+      let (resBad, missBad) := resolveNames allDefNames #[reqBad]
+      if !missReal.isEmpty || resReal.isEmpty || !missBad.isEmpty || resBad.isEmpty then
+        failedRefusalCount := failedRefusalCount + 1
+        refusalStatuses := refusalStatuses.push {
+          targetDef := reqReal
+          badDef := reqBad
+          status := "MISSING"
+          bypassedTheorems := #[]
+          detail := s!"could not resolve target/bad def (missing target={missReal.toList}, bad={missBad.toList})"
+        }
+      else
+        let realName := resReal[0]!
+        let badName := resBad[0]!
+        let allCovering := (defToTheorems.getD realName #[]).qsort (· < ·)
+        let covering :=
+          if !claimsResolved.isEmpty then
+            let claimCovering := allCovering.filter fun t => claimSet.contains t
+            if claimCovering.isEmpty then allCovering else claimCovering
+          else
+            allCovering
+        if covering.isEmpty then
+          failedRefusalCount := failedRefusalCount + 1
+          refusalStatuses := refusalStatuses.push {
+            targetDef := realName
+            badDef := badName
+            status := "UNCOVERED"
+            bypassedTheorems := #[]
+            detail := "0 clean non-parametric theorems cover target def (cannot exclude bad stub)"
+          }
+        else
+          let mut bypassed : Array String := #[]
+          let mut blockedBy : Array String := #[]
+          for tname in covering do
+            let isBypass ← match extracted.env.find? tname.toName with
+              | some ci =>
+                if runParametricCheck then
+                  Semantic.checkDefRefusalBypassedIO extracted.env ci.type realName.toName badName.toName isTargetPropDef
+                else
+                  pure false
+              | none => pure false
+            if isBypass then
+              bypassed := bypassed.push tname
+            else
+              blockedBy := blockedBy.push tname
+          if blockedBy.isEmpty then
+            failedRefusalCount := failedRefusalCount + 1
+            refusalStatuses := refusalStatuses.push {
+              targetDef := realName
+              badDef := badName
+              status := "BYPASSED"
+              bypassedTheorems := bypassed
+              detail := s!"all {bypassed.size} covering theorem(s) still hold when replacing {displayName realName} with {displayName badName}"
+            }
+          else
+            refusalStatuses := refusalStatuses.push {
+              targetDef := realName
+              badDef := badName
+              status := "HELD"
+              bypassedTheorems := bypassed
+              detail := s!"{blockedBy.size}/{covering.size} covering theorem(s) resisted replacement (e.g. {displayName blockedBy[0]!})"
             }
 
   let coverageTenths :=
@@ -319,6 +418,8 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
     failReasons := failReasons.push s!"{trustEscapes.size} reachable trust escape(s) (unsafe/@[implemented_by]/@[extern]/opaque)"
   if brokenClaimCount > 0 then
     failReasons := failReasons.push s!"{brokenClaimCount} declared claim(s) failed seam verification"
+  if failedRefusalCount > 0 then
+    failReasons := failReasons.push s!"{failedRefusalCount} SW4 refusal counterexample(s) bypassed specification"
   if !resolvedEntries.isEmpty && !reachable.isEmpty && verifiedDefs.isEmpty && !cleanThms.isEmpty && declaredPremises.size < reachable.size then
     failReasons := failReasons.push "0 reachable executable defs are covered by any non-parametric clean theorem (total spec/exec disconnect)"
   if !parametricSpecs.isEmpty then
@@ -355,6 +456,7 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
     disconnectedSpecs := disconnectedSpecs
     parametricSpecs := parametricSpecs
     claimStatuses := claimStatuses
+    refusalStatuses := refusalStatuses
   }
 
 end LeanCut.Seam

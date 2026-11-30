@@ -136,6 +136,12 @@ def printSeamReport (s : SeamReport) : IO Unit := do
       let mark := if cs.status == "STANDS" then "+" else "!"
       IO.println s!"    {mark} [{cs.status}] {displayName cs.claim}: {cs.detail}"
 
+  if !s.refusalStatuses.isEmpty then
+    IO.println "\n[REFUSALS] SW4 nearby incompatible constructions (realDef := badStub):"
+    for rs in s.refusalStatuses do
+      let mark := if rs.status == "HELD" then "+" else "!"
+      IO.println s!"    {mark} [{rs.status}] {displayName rs.targetDef} := {displayName rs.badDef}: {rs.detail}"
+
   if !s.trustEscapes.isEmpty then
     IO.println "\n[EXEC-TRUST-ESCAPE] Reachable runtime escapes on the execution path:"
     for item in s.trustEscapes.extract 0 (min 20 s.trustEscapes.size) do
@@ -212,6 +218,8 @@ def buildAuditMarkdown (res : AuditResult) : String := Id.run do
     lines := lines.push ""
     for cs in s.claimStatuses do
       lines := lines.push s!"- `CLAIM-{cs.status}`: `{displayName cs.claim}` ({cs.detail})"
+    for rs in s.refusalStatuses do
+      lines := lines.push s!"- `REFUSAL-{rs.status}`: `{displayName rs.targetDef} := {displayName rs.badDef}` ({rs.detail})"
     for item in s.trustEscapes.extract 0 (min 20 s.trustEscapes.size) do
       lines := lines.push s!"- `EXEC-TRUST-ESCAPE`: `{displayName item.defName}` ({String.intercalate ", " item.reasons.toList}) via `{String.intercalate " -> " item.callPath.toList}`"
     for item in s.parametricSpecs.extract 0 (min 20 s.parametricSpecs.size) do

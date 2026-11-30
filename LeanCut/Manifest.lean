@@ -149,6 +149,7 @@ def parseToml (content : String) : Except String SeamManifest := do
     | "modules" => m := { m with modules := ← parseStringArray v }
     | "entries" => m := { m with entries := ← parseStringArray v }
     | "claims" => m := { m with claims := ← parseStringArray v }
+    | "refusals" => m := { m with refusals := ← parseStringArray v }
     | "allowed_premises" => m := { m with allowedPremises := ← parseStringArray v }
     | "allowed_escapes" => m := { m with allowedEscapes := ← parseStringArray v }
     | "allowed_axioms" => m := { m with allowedAxioms := ← parseStringArray v }

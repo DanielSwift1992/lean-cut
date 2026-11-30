@@ -63,6 +63,7 @@ label = "MyApp"
 modules = ["MyApp", "MyApp.Main"]
 entries = ["MyApp.Main.main"]
 claims = ["MyApp.soundness"]
+refusals = ["MyApp.coreStep := MyApp.zeroStub"]
 allowed_premises = ["MyApp.parseInput"]
 strict_boundary = true
 ```
@@ -75,13 +76,15 @@ lean-cut seam --project /path/to/your/lean-project --strict --cert seam.json
 
 For every reachable executable definition, `lean-cut seam` classifies it as:
 
-- `VERIFIED-BRIDGE`: Covered by at least one clean, **non-parametric** theorem.
+- `VERIFIED-BRIDGE`: Covered by at least one clean, **non-parametric** theorem with no unused or redundant explicit `Prop` premises and no trust leaks.
 - `DECLARED-PREMISE`: Explicitly named in `allowed_premises` of `lean-cut.toml`.
 - `EXEC-TRUST-ESCAPE`: Reachable `unsafe`, `@[implemented_by]`, `@[extern]`, or `opaque` / `partial` definition with its shortest call path from the entrypoint.
 - `UNCOVERED-EXEC`: Reachable definition with zero covering theorems and not declared in `allowed_premises` (compiler structure field getters are excluded).
 - `DISCONNECTED-SPEC`: Clean theorem about target executable definitions that are unreachable from the entrypoints.
 
-**Kernel-verified parametric replacement test (`∀ f, T[d := f]`):** Before crediting a theorem `T` as covering an executable definition `d`, `lean-cut` replaces every occurrence of `d` in `T`'s statement with a fresh universally quantified variable `f : typeof d` and tests whether Lean's kernel proves `∀ f, T[d := f]` without `d`'s body. If provable, `T` is reported as `PARAMETRIC-SPEC` and cannot credit `d` as verified.
+**Kernel-verified replacement tests (`T -> forall f, T[d := f]` and `refusals`):**
+- Before crediting a theorem `T` as covering an executable definition `d`, `lean-cut` replaces every occurrence of `d` in `T`'s statement with a fresh universally quantified variable `f : typeof d` and tests whether Lean's kernel proves `T -> forall f, T[d := f]` (decomposing top-level `And` conjuncts) without `d`'s body. If provable, `T` is reported as `PARAMETRIC-SPEC` (catching standalone trivial claims as well as conjunctive piggybacking like `evalFast x = evalFast x ∧ otherSpec x`) and cannot credit `d`.
+- For each declared counterexample `TargetDef := BadStubDef` in `refusals`, `lean-cut` substitutes `BadStubDef` for `TargetDef` and tests whether all covering theorems still hold (`T -> T[TargetDef := BadStubDef]`). If every covering theorem accepts `BadStubDef`, the refusal fails with `REFUSAL-BYPASSED`.
 
 ### 3. PR Regression Gate (`lean-cut diff`)
 
@@ -122,6 +125,16 @@ lean-cut weaken --project /path/to/project --apply MyProject
 ```
 
 When `lean-cut.toml` exists in `project` (or `manifest` / `entry` is provided), the action automatically runs `lean-cut seam`, builds `lean-cut` against the project's own `lean-toolchain`, writes the Cut Certificate JSON, and posts the Markdown report to `GITHUB_STEP_SUMMARY` even when the gate fails.
+
+## Scope and limitations
+
+`lean-cut` checks compiled kernel terms and makes the boundary between proved code and unverified premises explicit. Keep these boundaries in mind:
+
+- **One-sided semantic probes:** When `lean-cut` reports a vacuous premise, tautology, redundant hypothesis, `PARAMETRIC-SPEC`, or `REFUSAL-BYPASSED`, the finding is backed by a kernel-checked proof term (`Meta.check`). When a probe does not close a goal within its heartbeat budget, that is not a proof of non-vacuity or specification completeness; general satisfiability and equivalence in Lean's logic are undecidable.
+- **Non-parametric does not mean complete:** Resisting `T -> forall f, T[d := f]` means `T` excludes at least one replacement `f`, not that `T` uniquely pins down every behavior of `d`. Use `refusals` to test that your claims reject specific weak or wrong stubs, and `lean-cut diff` against a base certificate to block coordinated weakening of both code and manifest.
+- **Current proof cost vs. axiom necessity:** The Price Ledger reports which current proof terms depend on each axiom (`Lean.collectAxioms`). A theorem that falls when dropping `Classical.choice` might still have an alternative constructive proof.
+- **Solver and scope bounds:** Semantic probes use `rfl`, `assumption`, `contradiction`, `subst`, linear arithmetic (`omega`), closed `decide`, and bounded `And` splitting; nonlinear arithmetic and arbitrary quantifier contradictions are outside the probe. Semantic premise redundancy runs on theorems with 2 to 6 explicit `Prop` hypotheses (MUS vacuity core up to 8). Eta-contracted proof terms stop binder-level pairing conservatively to avoid false positives. Call-graph traversal in `seam` and `@[implemented_by]` / `@[extern]` scanning cover the audited target modules rather than external packages or IO primitives.
+- **Toolchain match:** Because Lean `.olean` files are tied to the exact Lean release that compiled them, build `lean-cut` with the target project's Lean toolchain (automatic via `require` in `lakefile.toml` or via `action.yml`).
 
 ## License
 

@@ -132,6 +132,7 @@ structure SeamManifest where
   modules : Array String := #[]
   entries : Array String := #[]
   claims : Array String := #[]
+  refusals : Array String := #[]
   allowedPremises : Array String := #[]
   allowedEscapes : Array String := #[]
   allowedAxioms : Array String := #[]
@@ -291,6 +292,14 @@ structure SeamClaimStatus where
   detail : String
   deriving ToJson, FromJson, Inhabited
 
+structure SeamRefusalStatus where
+  targetDef : String
+  badDef : String
+  status : String
+  bypassedTheorems : Array String
+  detail : String
+  deriving ToJson, FromJson, Inhabited
+
 structure SeamReport where
   verdict : String
   entries : Array String
@@ -313,6 +322,7 @@ structure SeamReport where
   disconnectedSpecs : Array SeamDisconnectedItem
   parametricSpecs : Array SeamParametricItem
   claimStatuses : Array SeamClaimStatus
+  refusalStatuses : Array SeamRefusalStatus := #[]
   deriving ToJson, FromJson, Inhabited
 
 structure AxiomCount where

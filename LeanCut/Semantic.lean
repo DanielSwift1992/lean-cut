@@ -309,34 +309,124 @@ private partial def collectConstLevels (defName : Name) (e : Expr) : Array (List
     | _ => acc
   go e #[]
 
-/-- VC111 Def-Replacement Test (`∀ f, T[d := f]`):
+/-- Recursively assert `And` conjuncts of `(val : ty)` into `mvarId`'s local context (bounded depth). -/
+private def addAndConjuncts (mvarId : MVarId) (val : Expr) (ty : Expr) : Nat → MetaM MVarId
+  | 0 => do
+    let g1 ← mvarId.assert `vc111_h ty.consumeMData val
+    let (_, g2) ← g1.intro1
+    return g2
+  | d + 1 => do
+    let ty' := ty.consumeMData
+    match ty'.and? with
+    | some (lhs, rhs) =>
+      let leftVal := mkApp3 (.const ``And.left []) lhs rhs val
+      let rightVal := mkApp3 (.const ``And.right []) lhs rhs val
+      let g1 ← addAndConjuncts mvarId leftVal lhs d
+      addAndConjuncts g1 rightVal rhs d
+    | none =>
+      let g1 ← mvarId.assert `vc111_h ty' val
+      let (_, g2) ← g1.intro1
+      return g2
+
+/-- Close a goal with `tryCloseGoal`, decomposing top-level `And` conjunctions up to `depth`. -/
+private def tryCloseGoalWithAnd (mvarId : MVarId) (useOmega : Bool) : Nat → MetaM Bool
+  | 0 => tryCloseGoal mvarId useOmega (allowAssumption := true)
+  | d + 1 => do
+    if ← tryCloseGoal mvarId useOmega (allowAssumption := true) then
+      return true
+    mvarId.withContext do
+      let ty ← instantiateMVars (← mvarId.getType)
+      match ty.consumeMData.and? with
+      | some (lhs, rhs) =>
+        let ok ← runIsolated do
+          let mL ← mkFreshExprSyntheticOpaqueMVar lhs
+          let mR ← mkFreshExprSyntheticOpaqueMVar rhs
+          if !(← tryCloseGoalWithAnd mL.mvarId! useOmega d) then return false
+          if !(← tryCloseGoalWithAnd mR.mvarId! useOmega d) then return false
+          let prf := mkApp4 (.const ``And.intro []) lhs rhs (← instantiateMVars mL) (← instantiateMVars mR)
+          mvarId.assign prf
+          return true
+        if ok then
+          let mL ← mkFreshExprSyntheticOpaqueMVar lhs
+          let mR ← mkFreshExprSyntheticOpaqueMVar rhs
+          let _ ← tryCloseGoalWithAnd mL.mvarId! useOmega d
+          let _ ← tryCloseGoalWithAnd mR.mvarId! useOmega d
+          let prf := mkApp4 (.const ``And.intro []) lhs rhs (← instantiateMVars mL) (← instantiateMVars mR)
+          mvarId.assign prf
+          return true
+        else
+          return false
+      | none => return false
+
+/-- Shared kernel verifier for conditional VC111 replacement (`T → ∀ f, T[d := f]`)
+    and SW4 refusal bypass (`T → T[real := bad]`). Specializes `hT : T` at the goal's
+    introduced binders when well-typed and flattens `And` conjuncts before closing. -/
+private def proveConditionalReplacement (expandedTy : Expr) (replacedTy : Expr)
+    (extraQuantFVar? : Option Expr) : MetaM Bool := do
+  runIsolated do
+    let bodyWithQuant ← match extraQuantFVar? with
+      | some fvar => mkForallFVars #[fvar] replacedTy
+      | none => pure replacedTy
+    let goalTy ← withLocalDeclD `vc111_hT expandedTy fun hT =>
+      mkForallFVars #[hT] bodyWithQuant
+    let _ ← check goalTy
+    withLCtx {} {} do
+      let mvar ← mkFreshExprSyntheticOpaqueMVar goalTy
+      let (hTId, g1) ← mvar.mvarId!.intro1
+      let g2 ← match extraQuantFVar? with
+        | some _ => do
+          let (_, gNext) ← g1.intro1
+          pure gNext
+        | none => pure g1
+      let (xs, g3) ← g2.intros
+      let g4 ← g3.withContext do
+        let hTExpr := mkFVar hTId
+        let instExpr := mkAppN hTExpr (xs.map mkFVar)
+        match ← try some <$> inferType instExpr catch _ => pure none with
+        | some instTy =>
+          try
+            let _ ← check instExpr
+            addAndConjuncts g3 instExpr instTy 4
+          catch _ => pure g3
+        | none => pure g3
+      let useOmega := hasArithSignal goalTy
+      if ← tryCloseGoalWithAnd g4 useOmega 4 then
+        let prf ← instantiateMVars mvar
+        let _ ← check prf
+        return true
+      return false
+
+private def expandPropDefsIO (env : Environment) (thmTy : Expr) (exclude : Name)
+    (isTargetPropDef : Name → Bool) : IO Expr := do
+  if thmTy.getUsedConstants.any isTargetPropDef then
+    let initHb ← IO.getNumHeartbeats
+    let ctx : Core.Context := {
+      fileName := "<vc111-expand>"
+      fileMap := default
+      maxHeartbeats := 1500 * 1000
+      initHeartbeats := initHb
+    }
+    let st : Core.State := { env := env }
+    let pred (n : Name) : Bool := n != exclude && isTargetPropDef n
+    match ← ((deltaExpand thmTy pred).run ctx st).toIO' with
+    | .ok (e, _) => pure e
+    | .error _ => pure thmTy
+  else
+    pure thmTy
+
+/-- VC111 Conditional Def-Replacement Test (`T → ∀ f, T[d := f]`):
     Replaces every occurrence of executable definition `defName` in theorem type `ty`
     (after unfolding small target `Prop` spec defs, never unfolding `defName` itself)
     with a fresh universally quantified variable `f : typeof defName` and checks whether
-    Lean's kernel proves `∀ f, T[defName := f]` without `defName`'s body.
+    Lean's kernel proves `T → ∀ f, T[defName := f]` without `defName`'s body.
 
-    If `true`, theorem `T` is parametric/vacuous in `defName` (catches `eval x = eval x`,
-    `eval x ≥ 0`, `(eval xs).length ≥ 0`, `x = y → eval x = eval y`, `P (eval x) → P (eval x)`)
-    and MUST NOT credit `defName` as a verified bridge. -/
+    Catches standalone parametric claims (`eval x = eval x`, `eval x ≥ 0`,
+    `(eval xs).length ≥ 0`, `x = y → eval x = eval y`, `P (eval x) → P (eval x)`)
+    AND conjunctive piggybacking (`eval x = eval x ∧ verifiedStep x > 0`). -/
 def checkDefParametricIO (env : Environment) (thmTy : Expr) (defName : Name)
     (isTargetPropDef : Name → Bool) : IO Bool := do
   let some ci := env.find? defName | return false
-  let expandedTy : Expr ←
-    if thmTy.getUsedConstants.any isTargetPropDef then
-      let initHb ← IO.getNumHeartbeats
-      let ctx : Core.Context := {
-        fileName := "<vc111-expand>"
-        fileMap := default
-        maxHeartbeats := 1500 * 1000
-        initHeartbeats := initHb
-      }
-      let st : Core.State := { env := env }
-      let pred (n : Name) : Bool := n != defName && isTargetPropDef n
-      match ← ((deltaExpand thmTy pred).run ctx st).toIO' with
-      | .ok (e, _) => pure e
-      | .error _ => pure thmTy
-    else
-      pure thmTy
+  let expandedTy ← expandPropDefsIO env thmTy defName isTargetPropDef
   let lvlInsts := collectConstLevels defName expandedTy
   if lvlInsts.size != 1 then
     return false
@@ -344,23 +434,54 @@ def checkDefParametricIO (env : Environment) (thmTy : Expr) (defName : Name)
   if ci.levelParams.length != us.length then
     return false
   let dType := ci.type.instantiateLevelParams ci.levelParams us
-  runMetaBoolIO env 600 do
+  runMetaBoolIO env 700 do
     runIsolated do
       withLocalDeclD `vc111_f dType fun fvar => do
         let replaced := expandedTy.replace fun sub =>
           match sub with
           | .const c _ => if c == defName then some fvar else none
           | _ => none
-        let goalTy ← mkForallFVars #[fvar] replaced
-        let _ ← check goalTy
-        withLCtx {} {} do
-          let mvar ← mkFreshExprSyntheticOpaqueMVar goalTy
-          let (_, mvar2) ← mvar.mvarId!.intros
-          let useOmega := hasArithSignal goalTy
-          if ← tryCloseGoal mvar2 useOmega (allowAssumption := true) then
-            let prf ← instantiateMVars mvar
-            let _ ← check prf
-            return true
-          return false
+        proveConditionalReplacement expandedTy replaced (some fvar)
+
+/-- SW4 Refusal Bypass Test (`T → T[realDef := badDef]`):
+    Tests whether replacing `realDef` by a declared nearby incompatible construction `badDef`
+    (unfolding `badDef` when non-recursive) still leaves theorem `T` provable by Lean's kernel.
+    If `true`, `T` failed to exclude the counterexample `badDef`. -/
+def checkDefRefusalBypassedIO (env : Environment) (thmTy : Expr) (realDef badDef : Name)
+    (isTargetPropDef : Name → Bool) : IO Bool := do
+  let some realCi := env.find? realDef | return false
+  let some badCi := env.find? badDef | return false
+  let expandedTy ← expandPropDefsIO env thmTy realDef isTargetPropDef
+  let lvlInsts := collectConstLevels realDef expandedTy
+  if lvlInsts.size != 1 then
+    return false
+  let us := lvlInsts[0]!
+  if realCi.levelParams.length != us.length || badCi.levelParams.length != us.length then
+    return false
+  let replacedRaw := expandedTy.replace fun sub =>
+    match sub with
+    | .const c _ => if c == realDef then some (.const badDef us) else none
+    | _ => none
+  -- Unfold `badDef` in `replacedRaw` if non-recursive so `rfl`/`omega`/`decide` see its body
+  let canUnfoldBad := match badCi with
+    | .defnInfo di => !di.value.getUsedConstants.contains badDef
+    | _ => false
+  let replacedTy : Expr ←
+    if canUnfoldBad then
+      let initHb ← IO.getNumHeartbeats
+      let ctx : Core.Context := {
+        fileName := "<sw4-expand-bad>"
+        fileMap := default
+        maxHeartbeats := 1500 * 1000
+        initHeartbeats := initHb
+      }
+      let st : Core.State := { env := env }
+      match ← ((deltaExpand replacedRaw (fun n => n == badDef)).run ctx st).toIO' with
+      | .ok (e, _) => pure e
+      | .error _ => pure replacedRaw
+    else
+      pure replacedRaw
+  runMetaBoolIO env 700 do
+    proveConditionalReplacement expandedTy replacedTy none
 
 end LeanCut.Semantic
