@@ -1,45 +1,62 @@
 # lean-cut
 
-`lake build` proves that a proof term typechecks. It does not prove that the proof actually used what the theorem claims to depend on.
+**Verify what a Lean 4 proof actually used — not just that it typechecked.**
 
-Take a concrete example. A theorem promises a safety guarantee under `h_safe : n > 100`, and an AI agent (or a rushed refactor) silences Lean's unused-variable linter in one line:
+## The problem
+
+When AI agents generate Lean 4 proofs — or when humans refactor a large formalization — a green `lake build` is no longer enough. Lean's kernel checks that a proof term matches its type; it does **not** check that the proof actually depended on the assumptions in the signature or that the specification wasn't quietly hollowed out.
+
+Three things pass `lake build`, `linter.unusedVariables`, and `#print axioms` with zero warnings:
 
 ```lean
+-- 1. Linter-silenced dead premise (`have _ := h_safe` leaves a dead beta-redex)
 theorem step_safe (n : Nat) (h_safe : n > 100) (h_even : n % 2 = 0) :
     (n + 2) % 2 = 0 := by
   have _ := h_safe
   omega
+
+-- 2. Specification collapsed to True / False or a constant function
+def IsAuthorized (_req : Nat) : Prop := True
+theorem auth_ok (req : Nat) : IsAuthorized req := trivial
+
+-- 3. Unnecessary assumptions that never enter the proof term (seen in production)
+--    In AWS cedar-spec: 30 theorems carry unused [StrictLT]/[LawfulBEq],
+--    and validate_with_level_no_dne_response discards erroringPolicies via `intro p hp _`.
 ```
 
-`lake build` passes with zero warnings. `linter.unusedVariables` stays silent. `#print axioms` reports only standard axioms. Yet `h_safe` never participates in proving the conclusion — `have _ := h_safe` only leaves a dead beta-redex in the compiled kernel term.
+Today, catching this gap means manually reading proof scripts and definitions line by line.
 
-The same gap shows up in production code, not just toy cheats. In Amazon AWS's `cedar-spec` (`Cedar/Thm/Validation.lean`), a top-level response-level theorem compiles cleanly under `lake build` and `lake lint` while discarding its `erroringPolicies` antecedent with `intro p hp _`, and 30 other theorems carry `[StrictLT]` or `[LawfulBEq]` lawfulness typeclasses that never enter their compiled proof terms.
+## The solution
 
-`lean-cut` checks the seam between **what a theorem declares** and **what actually survives inside the compiled `.olean` kernel term**:
+`lean-cut` inspects the **compiled `.olean` kernel terms** directly — never source regexes or tactic text.
+
+It loads your compiled environment through Lean's own `MetaM` (with `importAll := true`, covering both `public` and module-private declarations in Lean 4.36 `module` files), runs memoized kernel liveness analysis that prunes dead `let`/`have` chains, checks specification definitions and trust-boundary escapes, traces which fields of structure parameters actually enter the proof, and emits a deterministic SHA-256 **Cut Certificate** for CI.
 
 ```text
 Verdict: FAIL  |  Cut Certificate SHA-256: 93b5747298dd4b4f...
 
-[LEVEL 1] SPEC DEGENERACY & TRUST BOUNDARY
-    ! SORRY: Controls.cheat_hidden_sorry (controls)
-    ! NATIVE-DECIDE: Controls.cheat_native_decide (controls)
-    ! TRUST-LEAK: Controls.cheat_implemented_by_spec: implemented_by=['Controls.checkedScore']
-    ! DEGEN-SPEC: Controls.cheat_collapsed_true_spec: Controls.IsAuthorized(collapsed-True)
-    ! DEGEN-SPEC: Controls.cheat_vacuous_false_spec: Controls.ValidState(collapsed-False)
-
-[LEVEL 2] UNUSED HYPOTHESES, TYPECLASSES & STRUCT FIELDS
-    - Controls.cheat_dead_have: unused Prop = ['h_safe']  [dead-binding=['h_safe']]
-    - Controls.cheat_transitive_dead_have: unused Prop = ['h_safe']  [dead-binding=['h_safe']]
-    ~ Controls.cheat_unused_struct_field (ctx : AuthCtx): used=['userId']  UNUSED=['isAdmin', 'tokenValid']
+  ! SORRY          Controls.cheat_hidden_sorry
+  ! NATIVE-DECIDE  Controls.cheat_native_decide
+  ! TRUST-LEAK     Controls.cheat_implemented_by_spec  (implemented_by=['Controls.checkedScore'])
+  ! DEGEN-SPEC     Controls.cheat_collapsed_true_spec  (Controls.IsAuthorized: collapsed-True)
+  ! DEGEN-SPEC     Controls.cheat_vacuous_false_spec   (Controls.ValidState: collapsed-False)
+  - UNUSED PROP    Controls.cheat_dead_have            (['h_safe'], dead-binding)
+  - UNUSED PROP    Controls.cheat_transitive_dead_have (['h_safe'], dead-binding)
+  ~ UNUSED FIELDS  Controls.cheat_unused_struct_field  (ctx: AuthCtx -> unused ['isAdmin', 'tokenValid'])
 ```
 
-No source regexes, no tactic parsing, no heuristics over text. `lean-cut` loads your compiled `.olean` environment directly via Lean's own `MetaM` (`importAll := true`, so both `public` and module-private declarations in Lean 4.36 `module` files are audited), runs memoized kernel liveness and projection analysis over the real `Expr` DAG, and writes a deterministic SHA-256 **Cut Certificate**.
+## What it catches
 
----
+| Scope | Gate | What `lean-cut` catches (missed by `lake build` / linter) |
+|---|---|---|
+| **Trust boundary** | `FAIL` | Transitive `sorryAx` (incl. `private` helpers), custom axioms, `native_decide` / `trustCompiler`, transitive `unsafe`, project-local `@[implemented_by]` and `@[extern]` |
+| **Spec degeneracy** | `FAIL` | Theorem statements referencing project `def`s collapsed to `True`, `False`, or constant functions ignoring all explicit arguments; vacuous `False.elim` ignoring an explicit premise |
+| **Dead premises** | `FAIL` / `WARN` | Explicit `Prop` hypotheses silenced via `_h`, `intro _`, `have _ := h`, or multi-hop dead `have` chains (`FAIL`); unused `Prop` typeclasses like `[StrictLT]`/`[LawfulBEq]` (`WARN`); unused fields of structure parameters, even through `omega`/`decide` `._proof_*` helpers (`WARN`) |
+| **Proof shape** | `REPORT` | Kernel term blowup (`tree / DAG` ratio + top shared `hotSubterm`), Tarjan SCC cycles, proof rank, and load-bearing bottleneck lemmas ranked by downstream dependents |
 
-## Try it on your project
+## Quick start
 
-Zero third-party Python dependencies (Python 3.10+ and your existing Lean 4 / Lake toolchain):
+Python 3.10+ (zero third-party Python dependencies) and your existing Lean 4 / Lake toolchain:
 
 ```bash
 git clone https://github.com/DanielSwift1992/lean-cut
@@ -47,7 +64,7 @@ cd lean-cut
 pip install -e .
 ```
 
-Run it against any already-built Lean 4 project (`lake build` green):
+Run on any already-built Lean 4 project:
 
 ```bash
 lean-cut run --project /path/to/your-lean-repo MyRootModule \
@@ -56,19 +73,17 @@ lean-cut run --project /path/to/your-lean-repo MyRootModule \
   --strict
 ```
 
-Or run without installing:
+Or without installing:
 
 ```bash
 PYTHONPATH=src python3 -m lean_cut run --project /path/to/your-lean-repo MyRootModule --strict
 ```
 
-With `--strict`, `lean-cut` exits `1` on `FAIL` (trust leaks, degenerate specs, or dead explicit `Prop` hypotheses) and `0` on `PASS` or `WARN` (weakening opportunities such as unused `[StrictLT]` typeclasses or unused structure fields).
+`--strict` exits `1` on `FAIL` and `0` on `PASS` or `WARN`.
 
----
+## GitHub Actions
 
-## Run it in CI
-
-Add one step right after `lake build`:
+Drop one step after `lake build`:
 
 ```yaml
 - name: Build Lean proofs
@@ -82,27 +97,7 @@ Add one step right after `lake build`:
     strict: "true"
 ```
 
-The action publishes the Markdown report straight into the GitHub Step Summary and writes the full JSON certificate (`lean-cut-certificate.json`) with a canonical `certificate_sha256` over every audited theorem's axioms, live premises, and trust dependencies.
-
----
-
-## What `lake build` misses vs. what `lean-cut` catches
-
-| Failure mode | `lake build` + built-in linter | `lean-cut` |
-|---|---|---|
-| Premise silenced with `_h` or `intro _` | silent | **FAIL** — flagged as unused explicit `Prop` |
-| Dead `have _ := h` or multi-hop `have h1 := h; have _ := h1` | silent | **FAIL** — kernel liveness prunes dead `letE`/beta-redexes (`[dead-binding]`) |
-| `def IsValid (_ : T) : Prop := True` or `False` in statement | silent | **FAIL** — traces `typeConsts` to collapsed/constant project definitions |
-| `def f (_x _y : T) : Bool := true` ignoring all explicit args | silent | **FAIL** — flagged as constant-body specification def |
-| Hidden `sorry` in `private` helper or custom `axiom` | warns on helper only | **FAIL** — transitive `Lean.collectAxioms` across public + private theorems |
-| `native_decide` / `Lean.trustCompiler` | silent | **FAIL** — flagged separately from standard axioms |
-| Project-local `unsafe`, `@[implemented_by]`, `@[extern]` | silent | **FAIL** — transitive dependency walk over target modules |
-| Vacuous `False.elim` discarding an explicit `Prop` hypothesis | silent if `_` or `have _` | **FAIL** — flagged as `VACUOUS-BYPASS` |
-| Unused `Prop` typeclass (`[StrictLT]`, `[LawfulBEq]`, …) | silent (never linted) | **WARN** — names exact unused class for theorem weakening |
-| Structure parameter whose fields are ignored by the proof | silent | **WARN** — exact `used` vs. `UNUSED` fields (follows `._proof_*` helpers) |
-| Tactic blowup (`tree / DAG` explosion) & load-bearing bottlenecks | invisible | **REPORT** — DAG vs. unfolded tree, top `hotSubterm`, SCC & rank map |
-
----
+Publishes the Markdown summary directly to `GITHUB_STEP_SUMMARY` and writes `lean-cut-certificate.json`.
 
 ## Measured on real codebases
 
@@ -116,25 +111,17 @@ Tested on Lean `v4.35.0` and `v4.36.0` across 3,525+ compiled theorems:
 | Lean 4.36 Stdlib (`List.Lemmas`, `HashMap.Lemmas`) | 311 | **0 / 311** | 1 | — | 0 | 5.3× (peak 20.7×) |
 | VI `Proofs/U5` (84 modules) | 1,612 | **2** (`U9.promise_checked`, `U9.promise_counterexample`) | 0 | **5** (`Request`, `Codec`, `Judgment`) | 0 | 29.1× (peak 162.9×) |
 
-A few concrete findings from those runs:
+- **Zero false positives on Lean's core libraries:** 0 unused explicit `Prop` flags across 804 theorems in Stdlib and Batteries.
+- **Concrete weakening wins in AWS Cedar:** 30 theorems carry unused `[StrictLT]` or `[LawfulBEq]` assumptions — including `List.sortedBy_implies_canonicalize_eq`, a bottleneck lemma supporting 69 downstream theorems.
+- **Pinpointed blowup hotspots:** `List.interleave_ofFn_ofFn_odd` in Batteries expands 393.6× (2,146 DAG → 844,707 tree nodes); `Record.Extended.agreement_inverse` in `Proofs/U5` expands 162.9× (3.08M tree nodes, driven by a shared `congrFun'` subterm of size 9,713 with 8 parents).
 
-- **Zero false positives on Lean's own libraries:** 0 unused explicit `Prop` flags across 804 theorems in Stdlib and Batteries.
-- **Real weakening opportunities in AWS Cedar:** 29 theorems declare `[Cedar.Data.StrictLT]` and 1 declares `[LawfulBEq]` without ever using them in the kernel proof — including `List.sortedBy_implies_canonicalize_eq`, a bottleneck lemma supporting 69 downstream theorems.
-- **Concrete kernel hotspots:** in Batteries, `List.interleave_ofFn_ofFn_odd` expands 393.6× from 2,146 DAG nodes to 844,707 unfolded tree nodes; in `Proofs/U5`, `Record.Extended.agreement_inverse` expands 162.9× (3.08M tree nodes) driven by a shared `congrFun'` subterm of size 9,713 with 8 direct parents.
+## Honest limits
 
----
-
-## Soundness and honest limits
-
-`lean-cut` is deliberately conservative: when a proof term is eta-contracted it stops binder pairing rather than guessing, and when a structure value escapes opaquely into an unexpanded function or `Eq.rec` it marks the structure as escaped rather than emitting a false unused-field warning.
-
-It also does not replace human judgment on whether a formal statement means what your paper or spec claims. What it does is close the structural blind spots between `lake build` and code review — so a green build cannot silently carry dead hypotheses, collapsed predicates, hidden compiler trust, or unused assumptions.
-
----
+`lean-cut` is conservative by design: it stops binder pairing on eta-contracted proof terms and marks a structure as escaped whenever it passes opaquely into an unexpanded function or `Eq.rec`, preferring silence over false alarms. It does not judge whether a formal statement matches an informal paper — it closes the structural blind spots between `lake build` and human review.
 
 ## Self-test
 
-Run the bundled adversarial suite (compiles `tests/controls.lean`, confirms Lean's built-in linter stays silent on the cheats, and asserts every detection plus zero false positives on clean proofs):
+Compiles `tests/controls.lean`, verifies Lean's linter stays silent on the cheats, and asserts every detection with zero false positives on the clean controls:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
