@@ -171,6 +171,11 @@ def analyze(
 
     semantic_vacuous_hits = [r for r in thms if r.get("vacuousPremises")]
     semantic_tautology_hits = [r for r in thms if r.get("tautologyGoal")]
+    semantic_redundant_hits = [
+        (r.get("redundantPropBinders", []), r)
+        for r in thms
+        if r.get("redundantPropBinders")
+    ]
 
     ax_counts = Counter()
     for r in thms:
@@ -267,6 +272,8 @@ def analyze(
         fail_reasons.append(f"{len(semantic_vacuous_hits)} theorem(s) with semantically vacuous premises")
     if semantic_tautology_hits:
         fail_reasons.append(f"{len(semantic_tautology_hits)} theorem(s) with tautological goal (holds without Prop premises)")
+    if semantic_redundant_hits:
+        fail_reasons.append(f"{len(semantic_redundant_hits)} theorem(s) with semantically redundant Prop hypothesis")
     if unused_explicit_prop:
         fail_reasons.append(f"{len(unused_explicit_prop)} theorem(s) with unused explicit Prop hypothesis")
 
@@ -281,14 +288,36 @@ def analyze(
 
     verdict = "FAIL" if fail_reasons else ("WARN" if warn_reasons else "PASS")
 
+    # Alpha-invariant statement & spec-definition fingerprints for `lean-cut diff`
+    def_hashes = {}
+    for d in defs:
+        cb = d.get("canonicalBody", "")
+        if cb:
+            def_hashes[d["name"]] = hashlib.sha256(cb.encode("utf-8")).hexdigest()[:16]
+
+    def_set = set(def_hashes.keys())
+    theorem_index = {}
+    for r in thms:
+        ct = r.get("canonicalType", "")
+        type_hash = hashlib.sha256(ct.encode("utf-8")).hexdigest()[:16] if ct else ""
+        theorem_index[r["name"]] = {
+            "module": r["module"],
+            "type_sha256": type_hash,
+            "spec_defs": sorted(c for c in r.get("typeConsts", []) if c in def_set),
+            "dag_nodes": r["dagNodes"],
+            "tree_nodes": r["treeNodes"],
+        }
+
     canonical_digest_payload = [
         {
             "name": r["name"],
             "module": r["module"],
+            "type_sha256": theorem_index[r["name"]]["type_sha256"],
             "axioms": sorted(r["axioms"]),
             "dagNodes": r["dagNodes"],
             "unusedProp": sorted(r.get("unusedPropBinders", [])),
             "deadBindingProp": sorted(r.get("deadBindingPropBinders", [])),
+            "redundantProp": sorted(r.get("redundantPropBinders", [])),
             "vacuousPremises": bool(r.get("vacuousPremises", False)),
             "tautologyGoal": bool(r.get("tautologyGoal", False)),
             "trustLeaks": sorted(
@@ -313,6 +342,10 @@ def analyze(
             "defs": len(defs),
             "declared_axioms": len(axioms_decl),
         },
+        "fingerprints": {
+            "theorems": theorem_index,
+            "defs": def_hashes,
+        },
         "level1": {
             "axiom_footprint": dict(ax_counts),
             "sorry_hits": sorry_hits,
@@ -323,6 +356,7 @@ def analyze(
             "spec_degen_hits": spec_degen_hits,
             "semantic_vacuous_hits": semantic_vacuous_hits,
             "semantic_tautology_hits": semantic_tautology_hits,
+            "semantic_redundant_hits": semantic_redundant_hits,
             "false_elim_with_unused": false_elim_with_unused,
             "trivial_with_unused_prop": trivial_with_unused_prop,
         },
@@ -395,6 +429,9 @@ def print_text_report(res: dict):
     print(f"    Tautological goals (kernel proved Q without explicit Prop premises): {len(l1['semantic_tautology_hits'])}")
     for r in l1["semantic_tautology_hits"][:15]:
         print(f"      ! TAUTOLOGY-GOAL: {display_name(r['name'])} ({r['module']})")
+    print(f"    Semantically redundant Prop hypotheses (kernel proved Q without h): {len(l1['semantic_redundant_hits'])}")
+    for red, r in l1["semantic_redundant_hits"][:15]:
+        print(f"      ! SEMANTIC-REDUNDANT: {display_name(r['name'])} ({r['module']}): redundant Prop = {red}")
     if l1["false_elim_with_unused"]:
         print(f"    Vacuous False.elim ignoring an explicit Prop hypothesis: {len(l1['false_elim_with_unused'])}")
         for exp_up, r in l1["false_elim_with_unused"][:10]:
@@ -472,13 +509,14 @@ def build_certificate_json(res: dict) -> dict:
     l2 = res["level2"]
     l3 = res["level3"]
     return {
-        "schema": "vi-cut-certificate/v2",
+        "schema": "vi-cut-certificate/v3",
         "label": res["label"],
         "verdict": res["verdict"],
         "certificate_sha256": res["certificate_sha256"],
         "fail_reasons": res["fail_reasons"],
         "warn_reasons": res["warn_reasons"],
         "counts": res["counts"],
+        "fingerprints": res["fingerprints"],
         "level1_summary": {
             "axiom_footprint": l1["axiom_footprint"],
             "sorry": [r["name"] for r in l1["sorry_hits"]],
@@ -489,6 +527,7 @@ def build_certificate_json(res: dict) -> dict:
             "degenerate_specs": [{"theorem": r["name"], "defs": bad} for bad, r in l1["spec_degen_hits"]],
             "semantic_vacuous": [r["name"] for r in l1["semantic_vacuous_hits"]],
             "semantic_tautology": [r["name"] for r in l1["semantic_tautology_hits"]],
+            "semantic_redundant": [{"theorem": r["name"], "redundant": red} for red, r in l1["semantic_redundant_hits"]],
             "vacuous_false_elim": [{"theorem": r["name"], "unused": up} for up, r in l1["false_elim_with_unused"]],
         },
         "level2_summary": {
@@ -558,7 +597,8 @@ def build_markdown_report(res: dict) -> str:
     l1 = cert["level1_summary"]
     if any([
         l1["sorry"], l1["custom_axioms"], l1["native_decide"], l1["bv_decide"],
-        l1["trust_leaks"], l1["degenerate_specs"], l1["semantic_vacuous"], l1["semantic_tautology"],
+        l1["trust_leaks"], l1["degenerate_specs"], l1["semantic_vacuous"],
+        l1["semantic_tautology"], l1["semantic_redundant"],
     ]):
         lines.append("## Level 1 Findings (Spec, Semantic Cut & Trust Boundary)")
         for n in l1["sorry"]:
@@ -577,6 +617,8 @@ def build_markdown_report(res: dict) -> str:
             lines.append(f"- `SEMANTIC-VACUOUS`: `{display_name(n)}` (kernel proved premises imply False)")
         for n in l1["semantic_tautology"]:
             lines.append(f"- `TAUTOLOGY-GOAL`: `{display_name(n)}` (kernel proved conclusion without explicit Prop premises)")
+        for item in l1["semantic_redundant"]:
+            lines.append(f"- `SEMANTIC-REDUNDANT`: `{display_name(item['theorem'])}` -> redundant `{item['redundant']}`")
         lines.append("")
 
     l2 = cert["level2_summary"]

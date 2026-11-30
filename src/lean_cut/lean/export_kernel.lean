@@ -10,7 +10,7 @@ structure BinderAudit where
   usedInType : Bool
   usedInProof : Bool
   usedInProofRaw : Bool
-  deriving ToJson
+  deriving ToJson, Inhabited
 
 structure StructFieldAudit where
   binderName : String
@@ -42,6 +42,7 @@ structure DefAudit where
   isUnsafe : Bool
   hasImplementedBy : Bool
   hasExtern : Bool
+  canonicalBody : String
   deriving ToJson
 
 structure TheoremAudit where
@@ -54,6 +55,7 @@ structure TheoremAudit where
   binders : Array BinderAudit
   unusedPropBinders : Array String
   deadBindingPropBinders : Array String
+  redundantPropBinders : Array String
   structAudits : Array StructFieldAudit
   usesFalseElim : Bool
   usesDecide : Bool
@@ -61,6 +63,7 @@ structure TheoremAudit where
   isTrivialBody : Bool
   vacuousPremises : Bool
   tautologyGoal : Bool
+  canonicalType : String
   unsafeDeps : Array String
   implementedByDeps : Array String
   externDeps : Array String
@@ -71,6 +74,29 @@ structure TheoremAudit where
 
 def hasSubstr (s sub : String) : Bool :=
   (s.splitOn sub).length > 1
+
+/-- Alpha-invariant canonical serialization of a kernel `Expr` (erases binder names & mdata).
+    Bounded by node budget so pathological huge terms never blow memory. -/
+partial def canonicalExprString (e : Expr) (maxNodes : Nat := 4000) : String :=
+  let rec go (e : Expr) : StateM Nat String := do
+    let rem ← get
+    if rem == 0 then return "…"
+    set (rem - 1)
+    match e with
+    | .bvar i => pure s!"#{i}"
+    | .fvar id => pure s!"f({id.name})"
+    | .mvar id => pure s!"m({id.name})"
+    | .sort u => pure s!"S({u})"
+    | .const n us => pure s!"C({n},{us.map toString})"
+    | .app f a => return s!"({← go f} {← go a})"
+    | .lam _ t b bi => return s!"L({reprStr bi},{← go t},{← go b})"
+    | .forallE _ t b bi => return s!"F({reprStr bi},{← go t},{← go b})"
+    | .letE _ t v b _ => return s!"Z({← go t},{← go v},{← go b})"
+    | .lit (.natVal n) => pure s!"N({n})"
+    | .lit (.strVal s) => pure s!"T({reprStr s})"
+    | .mdata _ b => go b
+    | .proj s i b => return s!"P({s},{i},{← go b})"
+  (go e).run' maxNodes
 
 def exprHeadName (e : Expr) : String :=
   match e.consumeMData.getAppFn.consumeMData with
@@ -462,6 +488,7 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
     isUnsafe := isUns
     hasImplementedBy := hasImpl
     hasExtern := hasExt
+    canonicalBody := canonicalExprString di.type ++ " := " ++ canonicalExprString di.value
   }
 
 /-- Walk transitive constant dependencies of `roots` to detect `unsafe`, target-local
@@ -654,26 +681,70 @@ def checkSemanticTautology (ty : Expr) (isTargetPropDef : Name → Bool) : MetaM
         return true
       return false
 
+/-- Check if a single explicit `Prop` hypothesis at index `dropIdx` (among all telescope fvars)
+    is semantically redundant: the conclusion can be proved by Lean's kernel from the remaining
+    hypotheses alone, even if the authored proof syntactically used `h` (e.g. via `if`/`absurd`). -/
+def checkSinglePremiseRedundant (ty : Expr) (isTargetPropDef : Name → Bool) (dropPos : Nat) : MetaM Bool := do
+  let expandedTy ← try deltaExpand ty isTargetPropDef catch _ => pure ty
+  runIsolated do
+    let goalInfo? ← forallTelescopeReducing expandedTy fun fvars body => do
+      if dropPos >= fvars.size then return none
+      let dropId := fvars[dropPos]!.fvarId!
+      if body.containsFVar dropId then return none
+      let lctx ← getLCtx
+      let mut kept : Array Expr := #[]
+      for i in [:fvars.size] do
+        if i == dropPos then continue
+        let fv := fvars[i]!
+        let d := lctx.get! fv.fvarId!
+        if d.type.containsFVar dropId then return none
+        kept := kept.push fv
+      let goalTy ← mkForallFVars kept body
+      return some (goalTy, kept.size)
+    let some (goalTy, numIntros) := goalInfo? | return false
+    withLCtx {} {} do
+      let mvar ← mkFreshExprSyntheticOpaqueMVar goalTy
+      let (_, mvar2) ← mvar.mvarId!.introNP numIntros
+      if ← tryCloseGoal mvar2 then
+        let prf ← instantiateMVars mvar
+        let _ ← check prf
+        return true
+      return false
+
 /-- Run semantic cut checks in isolated `CoreM` calls via `.toIO'` so per-theorem
-    heartbeat limits (20,000 heartbeats) are cleanly caught and never abort the main audit. -/
-def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name → Bool) : IO (Bool × Bool) := do
-  let hbCap : Nat := 20000 * 1000
-  let runOne (m : MetaM Bool) : IO Bool := do
+    heartbeat limits are cleanly caught and never abort the main audit. -/
+def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name → Bool)
+    (binders : Array BinderAudit) (alreadyUnused : Array String)
+    : IO (Bool × Bool × Array String) := do
+  let runOne (hb : Nat) (m : MetaM Bool) : IO Bool := do
     let initHb ← IO.getNumHeartbeats
     let ctx : Core.Context := {
       fileName := "<semantic>"
       fileMap := default
-      maxHeartbeats := hbCap
+      maxHeartbeats := hb * 1000
       initHeartbeats := initHb
     }
     let st : Core.State := { env := env }
     match ← (m.run'.run ctx st).toIO' with
     | .ok (b, _) => pure b
     | .error _ => pure false
-  let vac ← runOne (checkSemanticVacuous ty isTargetPropDef)
-  if vac then return (true, false)
-  let taut ← runOne (checkSemanticTautology ty isTargetPropDef)
-  return (false, taut)
+  let vac ← runOne 20000 (checkSemanticVacuous ty isTargetPropDef)
+  if vac then return (true, false, #[])
+  let taut ← runOne 20000 (checkSemanticTautology ty isTargetPropDef)
+  if taut then return (false, true, #[])
+  -- Per-premise semantic redundancy (when 2..6 explicit Prop hypotheses exist)
+  let mut expPropPositions : Array (Nat × String) := #[]
+  for i in [:binders.size] do
+    let b := binders[i]!
+    if b.isProp && b.isExplicit && !b.usedInType then
+      expPropPositions := expPropPositions.push (i, b.name)
+  let mut redundant : Array String := #[]
+  if expPropPositions.size >= 2 && expPropPositions.size <= 6 then
+    for (pos, bname) in expPropPositions do
+      if alreadyUnused.contains bname then continue
+      if ← runOne 12000 (checkSinglePremiseRedundant ty isTargetPropDef pos) then
+        redundant := redundant.push bname
+  return (false, false, redundant)
 
 unsafe def main (args : List String) : IO Unit := do
   let runSemantic := !(args.contains "--no-semantic")
@@ -731,11 +802,11 @@ unsafe def main (args : List String) : IO Unit := do
           if b.isProp && !b.usedInType && !b.usedInProof then some b.name else none
         let deadBindingProps := binders.filterMap fun b =>
           if b.isProp && !b.usedInType && !b.usedInProof && b.usedInProofRaw then some b.name else none
-        let (vacPrem, tautGoal) ←
+        let (vacPrem, tautGoal, redundantProps) ←
           if runSemantic && binders.any (fun b => b.isProp && b.isExplicit) then
-            runSemanticCutIO env ti.type isTargetNonRecDef
+            runSemanticCutIO env ti.type isTargetNonRecDef binders unusedProps
           else
-            pure (false, false)
+            pure (false, false, #[])
         let pConsts := ti.value.getUsedConstants
         let tConsts := ti.type.getUsedConstants
         let usesFalse := pConsts.any fun c =>
@@ -761,6 +832,7 @@ unsafe def main (args : List String) : IO Unit := do
           binders := binders
           unusedPropBinders := unusedProps
           deadBindingPropBinders := deadBindingProps
+          redundantPropBinders := redundantProps
           structAudits := structAudits
           usesFalseElim := usesFalse
           usesDecide := usesDec
@@ -768,6 +840,7 @@ unsafe def main (args : List String) : IO Unit := do
           isTrivialBody := isTrivialExpr ti.value
           vacuousPremises := vacPrem
           tautologyGoal := tautGoal
+          canonicalType := canonicalExprString ti.type
           unsafeDeps := unsafeD
           implementedByDeps := implD
           externDeps := extD
@@ -792,6 +865,7 @@ unsafe def main (args : List String) : IO Unit := do
           binders := #[]
           unusedPropBinders := #[]
           deadBindingPropBinders := #[]
+          redundantPropBinders := #[]
           structAudits := #[]
           usesFalseElim := false
           usesDecide := false
@@ -799,6 +873,7 @@ unsafe def main (args : List String) : IO Unit := do
           isTrivialBody := false
           vacuousPremises := false
           tautologyGoal := false
+          canonicalType := canonicalExprString ai.type
           unsafeDeps := #[]
           implementedByDeps := #[]
           externDeps := #[]

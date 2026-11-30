@@ -21,6 +21,7 @@ from lean_cut.auditor import (
     build_markdown_report,
     print_text_report,
 )
+from lean_cut.diff import build_diff_markdown, compare_certificates, print_diff_report
 from lean_cut.weaken import run_weaken
 
 
@@ -192,6 +193,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_wk.add_argument("--no-lake", action="store_true", help="Invoke `lean` directly instead of `lake`")
     p_wk.add_argument("--lean-path", default=None, help="Optional LEAN_PATH override when using --no-lake")
 
+    p_diff = sub.add_parser(
+        "diff",
+        help="Compare base and head Cut Certificates to block regressions and silent statement tampering in PRs.",
+    )
+    p_diff.add_argument("base_cert", help="Path to base Cut Certificate JSON")
+    p_diff.add_argument("head_cert", help="Path to head Cut Certificate JSON")
+    p_diff.add_argument("--markdown", default=None, help="Write Markdown diff summary to path")
+    p_diff.add_argument("--allow-type-change", action="store_true", help="Downgrade statement/spec-def changes from FAIL to WARN")
+    p_diff.add_argument("--allow-removed", action="store_true", help="Downgrade deleted theorems from FAIL to WARN")
+    p_diff.add_argument("--allow-bv-decide", action="store_true", help="Ignore new bv_decide uses")
+    p_diff.add_argument("--blowup-factor", type=float, default=5.0, help="Warn when tree/DAG ratio grows by >= factor (default: 5.0)")
+    p_diff.add_argument("--strict", action="store_true", help="Exit with code 1 when verdict is FAIL")
+    p_diff.add_argument("--quiet", action="store_true", help="Suppress stdout text report")
+
     return parser
 
 
@@ -212,6 +227,22 @@ def main(argv: list[str] | None = None) -> None:
             lean_path=args.lean_path,
         )
         code = 0 if (not args.apply or res.get("fixed_point")) else 1
+    elif args.command == "diff":
+        d = compare_certificates(
+            base_path=args.base_cert,
+            head_path=args.head_cert,
+            allow_type_change=args.allow_type_change,
+            allow_removed=args.allow_removed,
+            allow_bv_decide=args.allow_bv_decide,
+            blowup_factor=args.blowup_factor,
+        )
+        if not args.quiet:
+            print_diff_report(d)
+        if args.markdown:
+            md = build_diff_markdown(d)
+            Path(args.markdown).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.markdown).write_text(md, encoding="utf-8")
+        code = 1 if (args.strict and d["verdict"] == "FAIL") else 0
     else:
         code = emit_report(
             jsonl_path=args.jsonl_path,

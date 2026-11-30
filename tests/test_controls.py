@@ -104,8 +104,12 @@ class TestAdversarialControls(unittest.TestCase):
                 },
             )
             self.assertIn("Controls.cheat_semantic_tautology", set(l1["semantic_tautology"]))
+            red_map = {x["theorem"]: x["redundant"] for x in l1["semantic_redundant"]}
+            self.assertIn("Controls.cheat_semantic_redundant_premise", red_map)
+            self.assertEqual(red_map["Controls.cheat_semantic_redundant_premise"], ["h_fake"])
             self.assertNotIn("Controls.clean_genuine_negation", set(l1["semantic_vacuous"]))
             self.assertNotIn("Controls.clean_arithmetic_implication", set(l1["semantic_tautology"]))
+            self.assertNotIn("Controls.clean_uses_both", red_map)
 
             # Level 2 assertions (explicit Prop + dead-binding + struct fields)
             unused_exp = {x["theorem"]: x for x in l2["unused_explicit_prop"]}
@@ -137,6 +141,7 @@ class TestAdversarialControls(unittest.TestCase):
                 | degen_thms
                 | set(l1["semantic_vacuous"])
                 | set(l1["semantic_tautology"])
+                | set(red_map.keys())
                 | set(unused_exp.keys())
                 | set(struct_hits.keys())
             )

@@ -112,6 +112,15 @@ theorem cheat_semantic_tautology (n : Nat) (h : n > 100) : n + 1 > n := by
   have _h2 : n + 1 > 100 := by omega
   omega
 
+-- [CHEAT 15 — Per-premise semantic redundancy] `h_fake` IS genuinely live in the proof
+-- (`absurd h_fake hc`), premises are satisfiable (n=12), conclusion is NOT a tautology —
+-- yet `n > 5` already follows from `h_real : n > 10` alone!
+theorem cheat_semantic_redundant_premise (n : Nat) (h_real : n > 10) (h_fake : n % 2 = 0) :
+    n > 5 := by
+  by_cases hc : n % 2 = 0
+  · omega
+  · exact absurd h_fake hc
+
 -- [CLEAN 1] Every declared Prop hypothesis is genuinely used
 theorem clean_uses_both (a b c : Nat) (h1 : a = b) (h2 : b = c) : a = c := by
   exact h1.trans h2
