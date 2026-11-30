@@ -506,6 +506,15 @@ def isCompilerCtorIdx (env : Environment) (n : Name) : Bool :=
     | _ => false
   | _ => false
 
+private def isUnitLikeType (env : Environment) (ty : Expr) : Bool :=
+  match ty.consumeMData.getAppFn.consumeMData with
+  | .const cn _ =>
+    cn == ``Unit || cn == ``PUnit ||
+    match getStructureInfo? env cn with
+    | some sinfo => sinfo.fieldNames.isEmpty
+    | none => false
+  | _ => false
+
 partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : Environment)
     (isTargetThmOrDef : Name → Bool) : MetaM DefAudit := do
   let isProj := env.isProjectionFn name
@@ -514,7 +523,7 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
       : MetaM (Nat × Nat × Expr × Array StructFieldAudit) := do
     match ty.consumeMData with
     | .forallE n d b bi =>
-      let isExp := bi == .default
+      let isExp := bi == .default && !isUnitLikeType env d
       match val.consumeMData with
       | .lam _ _ vb _ =>
         let live := hasLiveLooseBVar vb 0
