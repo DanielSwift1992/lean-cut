@@ -453,6 +453,90 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
     else if a.fallsCount != b.fallsCount then a.fallsCount > b.fallsCount
     else a.dependency < b.dependency
 
+  -- Axiom Cut: locate local axiom-introducing root bottlenecks & phantom cascades
+  -- Traverse both direct theorem->theorem edges AND indirect theorem->def/opaque->theorem edges!
+  let mut defConstMap : Std.HashMap String (Array String) := {}
+  for d in defs do
+    defConstMap := defConstMap.insert d.name d.defConsts
+  for o in opaques do
+    defConstMap := defConstMap.insert o.name o.defConsts
+
+  let mut effDeps : Std.HashMap String (Array String) := {}
+  let mut effRevDeps : Std.HashMap String (Array String) := {}
+  for r in thms do
+    let mut seenThm : Std.HashSet String := {}
+    let mut seenDef : Std.HashSet String := {}
+    let mut dStack : Array String := #[]
+    let mut tArr : Array String := #[]
+    for c in r.proofConsts do
+      if thmSet.contains c && c != r.name && !seenThm.contains c then
+        seenThm := seenThm.insert c
+        tArr := tArr.push c
+      else if defConstMap.contains c && !seenDef.contains c then
+        seenDef := seenDef.insert c
+        dStack := dStack.push c
+    while !dStack.isEmpty do
+      let curD := dStack.back!
+      dStack := dStack.pop
+      for c in defConstMap.getD curD #[] do
+        if thmSet.contains c && c != r.name && !seenThm.contains c then
+          seenThm := seenThm.insert c
+          tArr := tArr.push c
+        else if defConstMap.contains c && !seenDef.contains c then
+          seenDef := seenDef.insert c
+          dStack := dStack.push c
+    effDeps := effDeps.insert r.name tArr
+    for d in tArr do
+      effRevDeps := effRevDeps.insert d ((effRevDeps.getD d #[]).push r.name)
+
+  let mut axiomCutEntries : Array AxiomCutEntry := #[]
+  for row in priceRows do
+    if row.category == "runtime_escape" then continue
+    let axName := row.dependency
+    let mut hasAx : Std.HashSet String := {}
+    for r in thms do
+      if r.axioms.contains axName then
+        hasAx := hasAx.insert r.name
+    if hasAx.isEmpty then continue
+    let mut roots : Array AxiomRootEntry := #[]
+    let mut phantomCnt : Nat := 0
+    for r in thms do
+      if !hasAx.contains r.name then continue
+      let ds := effDeps.getD r.name #[]
+      if !(ds.any fun d => hasAx.contains d) then
+        -- Local axiom root: introduces `axName` without inheriting it from another target theorem
+        let mut seen : Std.HashSet String := {}
+        let mut q : Array String := effRevDeps.getD r.name #[]
+        while !q.isEmpty do
+          let cur := q.back!
+          q := q.pop
+          if !seen.contains cur && hasAx.contains cur then
+            seen := seen.insert cur
+            for nxt in effRevDeps.getD cur #[] do
+              if !seen.contains nxt then q := q.push nxt
+        let drops := r.shortcutDroppedAxioms.contains axName
+        if drops then phantomCnt := phantomCnt + 1
+        roots := roots.push {
+          theoremName := r.name
+          module := r.module
+          downstreamAffected := seen.size
+          shortcutDropsAxiom := drops
+          shortcutTactic := if drops then r.shortcutTactic else none
+        }
+    let sortedRoots := roots.qsort fun a b =>
+      if a.shortcutDropsAxiom != b.shortcutDropsAxiom then a.shortcutDropsAxiom
+      else if a.downstreamAffected != b.downstreamAffected then a.downstreamAffected > b.downstreamAffected
+      else a.theoremName < b.theoremName
+    axiomCutEntries := axiomCutEntries.push {
+      axiomName := axName
+      category := row.category
+      totalAffected := hasAx.size
+      inheritedCount := hasAx.size - roots.size
+      rootCount := roots.size
+      phantomRootCount := phantomCnt
+      topRoots := sortedRoots.extract 0 (min 6 sortedRoots.size)
+    }
+
   -- Top blowups & bottlenecks
   let topBlowupsAll : Array BlowupEntry :=
     (thms.filterMap fun r =>
@@ -600,6 +684,7 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
     declaredAxiomCount := axiomsDecl.size
     axiomFootprint := axFootprint
     priceLedger := priceRows
+    axiomCut := axiomCutEntries
     sorryHits := sorryHits
     customAxiomHits := customAxHits
     nativeDecideHits := nativeDecideHits

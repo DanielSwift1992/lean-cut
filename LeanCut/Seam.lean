@@ -457,6 +457,59 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
               detail := s!"bounded probe proved neither ¬T nor T->T' on {inconc.size}/{covering.size} theorem(s) (SW0: not a refusal witness)"
             }
 
+  -- 8. Auto-SW4: automatically synthesize degenerate poison mutants for verified exec defs
+  --    (ZERO user config) and report which mutants survive the entire covering theorem suite.
+  let mut autoMutantChecks : Array AutoMutantSummary := #[]
+  let mut defsWithSurvivedMutant : Nat := 0
+  if runParametricCheck then
+    for item in verifiedDefs.extract 0 (min 24 verifiedDefs.size) do
+      let realName := item.defName
+      let mutants ← Semantic.synthAutoMutantsIO extracted.env realName.toName
+      if mutants.isEmpty then continue
+      let allCovering := (defToTheorems.getD realName #[]).qsort (· < ·)
+      let covering :=
+        if !claimsResolved.isEmpty then
+          let claimCovering := allCovering.filter fun t => claimSet.contains t
+          if claimCovering.isEmpty then allCovering else claimCovering
+        else
+          allCovering
+      if covering.isEmpty then continue
+      let mut survived : Array String := #[]
+      let mut refuted : Array String := #[]
+      let mut inconc : Array String := #[]
+      for (lbl, mutExpr) in mutants do
+        let mut anyRefuted := false
+        let mut allBypassed := true
+        for tname in covering do
+          let outcome ← match extracted.env.find? tname.toName with
+            | some ci =>
+              Semantic.checkExprRefusalIO extracted.env ci.type realName.toName mutExpr isTargetPropDef
+            | none => pure .inconclusive
+          match outcome with
+          | .refuted =>
+            anyRefuted := true
+            allBypassed := false
+            break
+          | .bypassed => pure ()
+          | .invalidType | .inconclusive =>
+            allBypassed := false
+        if anyRefuted then
+          refuted := refuted.push lbl
+        else if allBypassed then
+          survived := survived.push lbl
+        else
+          inconc := inconc.push lbl
+      if !survived.isEmpty then
+        defsWithSurvivedMutant := defsWithSurvivedMutant + 1
+      autoMutantChecks := autoMutantChecks.push {
+        defName := realName
+        module := item.module
+        coveringCount := covering.size
+        survivedMutants := survived
+        refutedMutants := refuted
+        inconclusiveMutants := inconc
+      }
+
   let coverageTenths :=
     if reachable.isEmpty then 0
     else (verifiedDefs.size * 1000) / reachable.size
@@ -487,6 +540,8 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
   if !uncoveredDefs.isEmpty then
     let msg := s!"{uncoveredDefs.size} reachable executable def(s) have 0 covering theorems (undeclared premises)"
     if strictBoundary then failReasons := failReasons.push msg else warnReasons := warnReasons.push msg
+  if defsWithSurvivedMutant > 0 then
+    warnReasons := warnReasons.push s!"{defsWithSurvivedMutant} verified exec def(s) admit auto-synthesized degenerate mutant(s) across all covering theorems (AUTO-SW4)"
 
   let verdict := if !failReasons.isEmpty then "FAIL" else if !warnReasons.isEmpty then "WARN" else "PASS"
 
@@ -513,6 +568,7 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
     parametricSpecs := parametricSpecs
     claimStatuses := claimStatuses
     refusalStatuses := refusalStatuses
+    autoMutantChecks := autoMutantChecks
     strictBoundary := strictBoundary
     allowedPremises := (allowedPremises.toList.eraseDups.toArray).qsort (· < ·)
     allowedEscapes := (allowedEscapes.toList.eraseDups.toArray).qsort (· < ·)

@@ -170,6 +170,28 @@ def compareCertificates (base head : AuditResult)
     for p in setDiffSorted hAllowPrem bAllowPrem do
       warnings := warnings.push { tag := "NEW-ALLOWED-PREMISE", detail := displayName p }
 
+    let collectSurvived (ms : Array AutoMutantSummary) : Std.HashSet String :=
+      ms.foldl (fun acc m =>
+        m.survivedMutants.foldl (fun acc2 mutLbl => acc2.insert s!"{displayName m.defName} := {mutLbl}") acc) {}
+    let collectRefuted (ms : Array AutoMutantSummary) : Std.HashSet String :=
+      ms.foldl (fun acc m =>
+        m.refutedMutants.foldl (fun acc2 mutLbl => acc2.insert s!"{displayName m.defName} := {mutLbl}") acc) {}
+    let bSurv := collectSurvived bb.autoMutantChecks
+    let hSurv := collectSurvived hb.autoMutantChecks
+    let hRef := collectRefuted hb.autoMutantChecks
+    if !bb.autoMutantChecks.isEmpty && hb.autoMutantChecks.isEmpty then
+      warnings := warnings.push {
+        tag := "AUTO-SW4-SKIPPED"
+        detail := "base seam included Auto-SW4 checks, but head omitted them (e.g. --no-semantic)"
+      }
+    else
+      for x in setDiffSorted hSurv bSurv do
+        warnings := warnings.push { tag := "NEW-AUTO-MUTANT-SURVIVED", detail := x }
+      -- SW0: only credit FIXED when head actually kernel-REFUTED the previously surviving mutant!
+      for x in setDiffSorted bSurv hSurv do
+        if hRef.contains x then
+          improvements := improvements.push { tag := "FIXED-AUTO-MUTANT-SURVIVED", detail := x }
+
     if hb.coverageTenths + 1 < bb.coverageTenths then
       warnings := warnings.push {
         tag := "BOUNDARY-COVERAGE-DROP"
@@ -275,15 +297,25 @@ def compareCertificates (base head : AuditResult)
     improvements := improvements
   }
 
-/-- Normalize legacy certificate JSON objects (e.g. `v5` reports from `v1.1.0` that predate
-    `shortcutProofHits`) so `loadCertificateFile` succeeds and `compareCertificates` emits a
-    clean `SCHEMA-MISMATCH` diagnostic instead of failing on a missing JSON key. -/
+/-- Normalize legacy certificate JSON objects (e.g. `v5`/`v6` reports that predate
+    `shortcutProofHits`, `axiomCut`, or `seam.autoMutantChecks`) so `loadCertificateFile`
+    succeeds and `compareCertificates` emits a clean `SCHEMA-MISMATCH` diagnostic. -/
 private def normalizeLegacyCertJson (j : Json) : Json :=
   match j with
   | .obj _ =>
-    match j.getObjVal? "shortcutProofHits" with
-    | .ok _ => j
-    | .error _ => j.setObjVal! "shortcutProofHits" (Json.arr #[])
+    let j1 := match j.getObjVal? "shortcutProofHits" with
+      | .ok _ => j
+      | .error _ => j.setObjVal! "shortcutProofHits" (Json.arr #[])
+    let j2 := match j1.getObjVal? "axiomCut" with
+      | .ok _ => j1
+      | .error _ => j1.setObjVal! "axiomCut" (Json.arr #[])
+    match j2.getObjVal? "seam" with
+    | .ok seamObj@(.obj _) =>
+      let seam1 := match seamObj.getObjVal? "autoMutantChecks" with
+        | .ok _ => seamObj
+        | .error _ => seamObj.setObjVal! "autoMutantChecks" (Json.arr #[])
+      j2.setObjVal! "seam" seam1
+    | _ => j2
   | other => other
 
 def loadCertificateFile (path : System.FilePath) : IO AuditResult := do

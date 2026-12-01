@@ -6,9 +6,9 @@ Lean 4 auditor for proof dependencies, unused hypotheses, and selected specifica
 
 ## What it checks
 
-- **Trust and dependencies:** Axiom usage (`sorryAx`, custom axioms, `native_decide`, `bv_decide`, `Classical.choice`, `propext`, `Quot.sound`), dependency counts ("what stands if you drop X"), runtime escapes (`unsafe`, `@[implemented_by]`, `@[extern]`), proof-term size/graph metrics, and kernel-verified `SHORTCUT-PROOF` detection (`rfl`, `assumption`, closed `decide`, `omega`) that flags bloated or over-axiomatized proofs admitting a direct shorter or axiom-lighter proof.
+- **Trust and dependencies:** Axiom usage (`sorryAx`, custom axioms, `native_decide`, `bv_decide`, `Classical.choice`, `propext`, `Quot.sound`), dependency counts ("what stands if you drop X"), **Axiom Cut** (local axiom-introducing bottleneck roots and phantom cascades removable via `SHORTCUT-PROOF`), runtime escapes (`unsafe`, `@[implemented_by]`, `@[extern]`), proof-term size/graph metrics, and kernel-verified `SHORTCUT-PROOF` detection (`rfl`, `assumption`, closed `decide`, `omega`).
 - **Binders and hypotheses:** Direct and transitive unused `Prop` hypotheses (including `Prop` typeclass binders, separated from `instance` declarations, with `sorryAx`-tainted theorems filtered out of secondary Level 2 noise), unused structure fields, and bounded `Meta.check`-backed probes for vacuous premises, tautological goals, and redundant logical `Prop` hypotheses (both explicit `(h : P)` and non-typeclass implicit `{h : P}`).
-- **Execution seam and diffs:** Reachability from executable entrypoints to covering theorems, bounded parametricity probes (`T → ∀ f, T[d := f]`), explicit counterexample refusals (`TargetDef := BadStubDef`), and cross-commit JSON report diffs (`diff`) for statement/helper changes and regressions.
+- **Execution seam and diffs:** Reachability from executable entrypoints to covering theorems, bounded parametricity probes (`T → ∀ f, T[d := f]`), explicit counterexample refusals (`TargetDef := BadStubDef`), **Auto-SW4** (zero-config automatic synthesis of degenerate poison mutants such as `fun _ => 0`, `fun _ => false`, `fun x => x` checked across all covering theorems), and cross-commit JSON report diffs (`diff`) for statement/helper changes and regressions.
 
 Some findings (such as `opaque` definitions, tautologies, or constant predicates) can be intentional depending on the codebase; `lean-cut` surfaces them for review or policy gating.
 
@@ -31,7 +31,7 @@ To use `#lean_cut_seam` or `lake exe lean-cut` with your project's exact Lean to
 [[require]]
 name = "lean-cut"
 git = "https://github.com/DanielSwift1992/lean-cut"
-rev = "v1.2.0"
+rev = "v1.3.0"
 ```
 
 ## Quick start
@@ -47,12 +47,12 @@ def coreStep (x : Nat) : Nat := x + 1
 def zeroStub (_x : Nat) : Nat := 0
 def main (x : Nat) : Nat := coreStep (parseRaw x)
 
-theorem coreStep_pos (x : Nat) : coreStep x > 0 := by simp [coreStep]
-theorem main_pos (x : Nat) : main x > 0 := by simp [main, coreStep]
+theorem coreStep_gt (x : Nat) : coreStep x > x := by simp [coreStep]
+theorem main_gt (x : Nat) : main x > x := by simp [main, coreStep, parseRaw]; omega
 
 #lean_cut_seam
   entries  := [Example.main]
-  claims   := [Example.main_pos, Example.coreStep_pos]
+  claims   := [Example.main_gt, Example.coreStep_gt]
   refusals := [Example.coreStep := Example.zeroStub]
   premises := [Example.parseRaw]
   strict_boundary := true
@@ -85,7 +85,7 @@ If running directly from a clone of `lean-cut`, replace `lake exe lean-cut` with
 Ensure your target Lean project is built in a prior step, then run:
 
 ```yaml
-- uses: DanielSwift1992/lean-cut@v1.2.0
+- uses: DanielSwift1992/lean-cut@v1.3.0
   with:
     project: .
     modules: MyProject

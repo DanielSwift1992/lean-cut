@@ -335,11 +335,12 @@ def coreStep (x : Nat) : Nat := x + 1
 def zeroStub (_x : Nat) : Nat := 0
 def main (x : Nat) : Nat := coreStep (parseRaw x)
 
-theorem coreStep_pos (x : Nat) : coreStep x > 0 := by
+theorem coreStep_pos (x : Nat) : coreStep x > x := by
   simp [coreStep]
 
-theorem main_pos (x : Nat) : main x > 0 := by
-  simp [main, coreStep]
+theorem main_pos (x : Nat) : main x > x := by
+  simp [main, coreStep, parseRaw]
+  omega
 
 end CleanApp
 "
@@ -538,8 +539,8 @@ def coreStep (x : Nat) : Nat := x + 1
 def zeroStub (_x : Nat) : Nat := 0
 def main (x : Nat) : Nat := coreStep (parseRaw x)
 
-theorem coreStep_pos (x : Nat) : coreStep x > 0 := by simp [coreStep]
-theorem main_pos (x : Nat) : main x > 0 := by simp [main, coreStep]
+theorem coreStep_pos (x : Nat) : coreStep x > x := by simp [coreStep]
+theorem main_pos (x : Nat) : main x > x := by simp [main, coreStep, parseRaw]; omega
 
 #lean_cut_seam
   entries  := [ElabClean.main]
@@ -975,6 +976,165 @@ def testV12ShortcutAndSorryFilter (bin : System.FilePath) : IO Unit := do
   finally
     rmTree tmp
 
+def testV13AxiomCutAndAutoSW4 (bin : System.FilePath) : IO Unit := do
+  let tmp := System.FilePath.mk "/tmp/leancut_test_v13"
+  rmTree tmp
+  IO.FS.createDirAll tmp
+  try
+    let demoFile := tmp / "V13Demo.lean"
+    let demoSrc := String.intercalate "\n" [
+      "namespace V13Demo",
+      "",
+      "-- 1. Phantom Axiom Root + direct downstream + def-bridged downstream (`root -> def bridge -> child`)",
+      "theorem root_phantom (n : Nat) : n + 0 = n := by",
+      "  cases Classical.em (n = 0) with",
+      "  | inl _ => rfl",
+      "  | inr _ => rfl",
+      "",
+      "def bridgeDef (n : Nat) : { k : Nat // k = n } := ⟨n + 0, root_phantom n⟩",
+      "",
+      "theorem downstream_1 (n : Nat) : (n + 0) + 0 = n := by",
+      "  exact Eq.trans (congrArg (· + 0) (root_phantom n)) (root_phantom n)",
+      "",
+      "theorem downstream_via_def (n : Nat) : (bridgeDef n).val = n := (bridgeDef n).property",
+      "",
+      "-- 2. Auto-SW4 weak vs strong spec + alreadyZero negative control",
+      "def sanitizeWeak (x : Nat) : Nat := if x > 100 then 100 else x",
+      "theorem sanitizeWeak_le (x : Nat) : sanitizeWeak x ≤ x := by",
+      "  simp only [sanitizeWeak]; split <;> omega",
+      "",
+      "def sanitizeStrong (x : Nat) : Nat := if x > 100 then 100 else x",
+      "theorem sanitizeStrong_le (x : Nat) : sanitizeStrong x ≤ x := by",
+      "  simp only [sanitizeStrong]; split <;> omega",
+      "theorem sanitizeStrong_cap (x : Nat) : sanitizeStrong x ≤ 100 := by",
+      "  simp only [sanitizeStrong]; split <;> omega",
+      "theorem sanitizeStrong_5 : sanitizeStrong 5 = 5 := rfl",
+      "",
+      "def idStep (x : Nat) : Nat := x",
+      "theorem idStep_eq (x : Nat) : idStep x = x := rfl",
+      "",
+      "def main (x : Nat) : Nat := sanitizeWeak x + sanitizeStrong x + idStep x",
+      "theorem main_nonneg (x : Nat) : main x ≤ x + x + x := by",
+      "  simp only [main, idStep]",
+      "  have h1 := sanitizeWeak_le x",
+      "  have h2 := sanitizeStrong_le x",
+      "  omega",
+      "",
+      "end V13Demo"
+    ]
+    IO.FS.writeFile demoFile demoSrc
+    let comp ← runCmd "lean" #["-R", tmp.toString, "-o", (tmp / "V13Demo.olean").toString, demoFile.toString] (cwd := some tmp)
+    check (comp.exitCode == 0) s!"failed to compile V13Demo.lean:\n{comp.stdout}\n{comp.stderr}"
+
+    let certPath := tmp / "v13_seam.json"
+    let r ← runCmd bin.toString #[
+      "seam", "--entry", "V13Demo.main", "--cert", certPath.toString, "--label", "v13-demo", "V13Demo"
+    ] (env := #[("LEAN_PATH", some tmp.toString)])
+    check (r.exitCode == 0) s!"seam V13Demo failed:\n{r.stderr}\n{r.stdout}"
+
+    let txt ← IO.FS.readFile certPath
+    let res : AuditResult ← match Json.parse txt >>= fromJson? with
+      | .ok v => pure v
+      | .error e => throw <| IO.userError s!"parse v13 cert failed: {e}"
+
+    -- Check Axiom Cut & Phantom Root cascade
+    let some choiceCut := res.axiomCut.find? (fun c => c.axiomName == "Classical.choice")
+      | throw <| IO.userError s!"missing Classical.choice in axiomCut: {res.axiomCut.map (·.axiomName)}"
+    check (choiceCut.totalAffected == 3) s!"expected 3 Classical.choice affected, got {choiceCut.totalAffected}"
+    check (choiceCut.inheritedCount == 2) s!"expected 2 inherited, got {choiceCut.inheritedCount}"
+    check (choiceCut.rootCount == 1) s!"expected 1 local root, got {choiceCut.rootCount}"
+    check (choiceCut.phantomRootCount == 1) s!"expected 1 phantom root, got {choiceCut.phantomRootCount}"
+    let some topR := choiceCut.topRoots[0]? | throw <| IO.userError "missing top root in Classical.choice axiomCut"
+    check (topR.theoremName == "V13Demo.root_phantom") s!"expected root_phantom, got {topR.theoremName}"
+    check (topR.downstreamAffected == 2) s!"expected downstreamAffected=2, got {topR.downstreamAffected}"
+    check topR.shortcutDropsAxiom "root_phantom must be flagged as shortcutDropsAxiom=true"
+    check (topR.shortcutTactic == some "rfl") s!"expected shortcutTactic=some rfl, got {topR.shortcutTactic}"
+
+    -- Check Auto-SW4 mutant synthesis & refutation
+    let some s := res.seam | throw <| IO.userError "missing seam section in v13 cert"
+    let findAuto (n : String) := s.autoMutantChecks.find? fun a => a.defName == n
+
+    match findAuto "V13Demo.sanitizeWeak" with
+    | some a =>
+      check (a.survivedMutants.contains "fun _ => 0") s!"expected fun _ => 0 to survive sanitizeWeak; got {a.survivedMutants}"
+      check (a.survivedMutants.contains "arg#1 (id)") s!"expected alpha-invariant arg#1 (id) to survive sanitizeWeak; got {a.survivedMutants}"
+      check (a.refutedMutants.contains "fun _ => 1") s!"expected fun _ => 1 to be refuted by sanitizeWeak; got {a.refutedMutants}"
+    | none => throw <| IO.userError "missing Auto-SW4 entry for sanitizeWeak"
+
+    match findAuto "V13Demo.sanitizeStrong" with
+    | some a =>
+      check a.survivedMutants.isEmpty s!"expected 0 survived mutants for sanitizeStrong, got {a.survivedMutants}"
+      check (a.refutedMutants.contains "fun _ => 0") s!"expected fun _ => 0 refuted for sanitizeStrong; got {a.refutedMutants}"
+      check (a.refutedMutants.contains "fun _ => 1") s!"expected fun _ => 1 refuted for sanitizeStrong; got {a.refutedMutants}"
+      check (a.refutedMutants.contains "arg#1 (id)") s!"expected arg#1 (id) refuted for sanitizeStrong; got {a.refutedMutants}"
+    | none => throw <| IO.userError "missing Auto-SW4 entry for sanitizeStrong"
+
+    match findAuto "V13Demo.idStep" with
+    | some a =>
+      check a.survivedMutants.isEmpty s!"fun x => x is defEq to idStep and must NOT be flagged as survived mutant; got {a.survivedMutants}"
+      check (a.refutedMutants.contains "fun _ => 0") "fun _ => 0 must be refuted for idStep"
+      check (a.refutedMutants.contains "fun _ => 1") "fun _ => 1 must be refuted for idStep"
+    | none => throw <| IO.userError "missing Auto-SW4 entry for idStep"
+
+    -- Check Diff: (a) omitting Auto-SW4 checks emits AUTO-SW4-SKIPPED (NOT FIXED-AUTO-MUTANT-SURVIVED!),
+    --             (b) moving a mutant from survived -> refuted emits FIXED-AUTO-MUTANT-SURVIVED,
+    --             (c) adding a newly surviving mutant emits NEW-AUTO-MUTANT-SURVIVED!
+    let sSkipped : SeamReport := { s with autoMutantChecks := #[] }
+    let repSkip := Diff.compareCertificates res { res with seam := some sSkipped }
+    check (repSkip.warnings.any fun w => w.tag == "AUTO-SW4-SKIPPED") "omitting Auto-SW4 must warn AUTO-SW4-SKIPPED"
+    check (!(repSkip.improvements.any fun w => w.tag == "FIXED-AUTO-MUTANT-SURVIVED"))
+      "omitting Auto-SW4 must NOT falsely credit FIXED-AUTO-MUTANT-SURVIVED"
+
+    let sRefutedAll : SeamReport := {
+      s with
+      autoMutantChecks := s.autoMutantChecks.map fun a =>
+        { a with survivedMutants := #[], refutedMutants := a.refutedMutants ++ a.survivedMutants }
+    }
+    let headRefuted : AuditResult := { res with seam := some sRefutedAll }
+    let repNew := Diff.compareCertificates headRefuted res
+    check (repNew.warnings.any fun w => w.tag == "NEW-AUTO-MUTANT-SURVIVED") "diff must report NEW-AUTO-MUTANT-SURVIVED"
+    let repFix := Diff.compareCertificates res headRefuted
+    check (repFix.improvements.any fun w => w.tag == "FIXED-AUTO-MUTANT-SURVIVED")
+      "diff must report FIXED-AUTO-MUTANT-SURVIVED when head actually REFUTED the mutant"
+
+    -- Check direct ill-typed mutant rejected by `Semantic.checkExprRefusalIO` BEFORE betaReduce!
+    initSearchPath (← findSysroot)
+    let prevSp ← searchPathRef.get
+    searchPathRef.set (tmp :: prevSp)
+    let badOut ← try
+      let envV13 ← importModules #[{ module := `V13Demo }] {} 0
+      let some (.thmInfo tiWeak) := envV13.find? `V13Demo.sanitizeWeak_le
+        | throw <| IO.userError "missing V13Demo.sanitizeWeak_le"
+      let badBoolMut := Expr.lam `b (.const ``Bool []) (mkNatLit 0) .default
+      Semantic.checkExprRefusalIO envV13 tiWeak.type `V13Demo.sanitizeWeak badBoolMut (fun _ => false)
+    finally
+      searchPathRef.set prevSp
+    match badOut with
+    | .invalidType => pure ()
+    | _ => throw <| IO.userError "ill-typed Bool->Nat mutant for Nat->Nat def must return invalidType (not refuted!)"
+
+    -- Check legacy v6 seam JSON (missing `axiomCut` & `seam.autoMutantChecks`) loads cleanly -> SCHEMA-MISMATCH
+    let legacyPath := tmp / "legacy_v6_seam.json"
+    let rawJson ← match Json.parse txt with | .ok j => pure j | .error e => throw <| IO.userError e
+    let legacyJson := match rawJson with
+      | .obj kvs =>
+        let kvs1 := (kvs.erase "axiomCut").insert "schema" (Json.str "lean-cut-certificate/v6")
+        let j1 := Json.obj kvs1
+        match j1.getObjVal? "seam" with
+        | .ok (.obj skvs) => j1.setObjVal! "seam" (Json.obj (skvs.erase "autoMutantChecks"))
+        | _ => j1
+      | other => other
+    IO.FS.writeFile legacyPath legacyJson.pretty
+    let loadedV6 ← Diff.loadCertificateFile legacyPath
+    check (loadedV6.schema == "lean-cut-certificate/v6") "legacy v6 cert must preserve schema=v6"
+    let repV6 := Diff.compareCertificates loadedV6 res
+    check (repV6.verdict == "FAIL") "v6 vs v7 diff must FAIL"
+    check (repV6.regressions.any fun x => x.tag == "SCHEMA-MISMATCH") "v6 vs v7 diff must emit SCHEMA-MISMATCH"
+
+    IO.println "[PASS] testV13AxiomCutAndAutoSW4"
+  finally
+    rmTree tmp
+
 def main : IO UInt32 := do
   let bin ← locateLeanCutBin
   IO.println s!"Running lean-cut v{LeanCut.version} native test suite using {bin}..."
@@ -987,5 +1147,6 @@ def main : IO UInt32 := do
   testInLeanSeamElab
   testV11Upgrades bin
   testV12ShortcutAndSorryFilter bin
-  IO.println "\nAll 9 native lean-cut test suites PASSED."
+  testV13AxiomCutAndAutoSW4 bin
+  IO.println "\nAll 10 native lean-cut test suites PASSED."
   return 0

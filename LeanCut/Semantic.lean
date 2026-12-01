@@ -538,7 +538,7 @@ private def sampleTermsForType (ty : Expr) (bi : BinderInfo := .default) : MetaM
     catch _ => return #[]
   let ty' ← whnfR ty
   match ty'.getAppFn.consumeMData with
-  | .const ``Nat _ => return #[mkNatLit 0, mkNatLit 1, mkNatLit 2]
+  | .const ``Nat _ => return #[mkNatLit 0, mkNatLit 1, mkNatLit 2, mkNatLit 101]
   | .const ``Bool _ => return #[.const ``Bool.false [], .const ``Bool.true []]
   | .const ``Int _ => return #[mkApp (.const ``Int.ofNat []) (mkNatLit 0), mkApp (.const ``Int.ofNat []) (mkNatLit 1)]
   | .const ``String _ => return #[mkStrLit ""]
@@ -695,6 +695,145 @@ def checkDefRefusalIO (env : Environment) (thmTy : Expr) (realDef badDef : Name)
   if ← runMetaBoolIO env 700 (tryProveNegation replacedTy) then
     return .refuted
   if ← runMetaBoolIO env 700 (proveConditionalReplacement expandedTy replacedTy none) then
+    return .bypassed
+  return .inconclusive
+
+/-- Automatically synthesize type-safe degenerate poison mutants for a monomorphic executable
+    definition `defName` (e.g. `fun _ => 0`, `fun _ => 1`, `fun _ => false`, `fun _ => true`,
+    `fun _ => ""`, `fun _ => none`, `fun _ => []`, `fun _ => #[]`, and identity projections),
+    strictly skipping any candidate already definitionally equal (`isDefEq`) to `defName`'s body. -/
+def synthAutoMutantsIO (env : Environment) (defName : Name) : IO (Array (String × Expr)) := do
+  let some (.defnInfo di) := env.find? defName | return #[]
+  if !di.levelParams.isEmpty then return #[]
+  let initHb ← IO.getNumHeartbeats
+  let ctx : Core.Context := {
+    fileName := "<auto-sw4-synth>"
+    fileMap := default
+    maxHeartbeats := 250 * 1000
+    initHeartbeats := initHb
+  }
+  let st : Core.State := { env := env }
+  let action : MetaM (Array (String × Expr)) := do
+    forallTelescope di.type fun fvars ret => do
+      let retW ← whnf ret
+      let mut cands : Array (String × Expr) := #[]
+      if retW.isConstOf ``Nat then
+        cands := cands.push ("fun _ => 0", mkNatLit 0)
+        cands := cands.push ("fun _ => 1", mkNatLit 1)
+      else if retW.isConstOf ``Int then
+        cands := cands.push ("fun _ => 0", mkApp (.const ``Int.ofNat []) (mkNatLit 0))
+        cands := cands.push ("fun _ => 1", mkApp (.const ``Int.ofNat []) (mkNatLit 1))
+      else if retW.isConstOf ``Bool then
+        cands := cands.push ("fun _ => false", .const ``Bool.false [])
+        cands := cands.push ("fun _ => true", .const ``Bool.true [])
+      else if retW.isConstOf ``String then
+        cands := cands.push ("fun _ => \"\"", mkStrLit "")
+      else if retW.isAppOfArity ``Option 1 then
+        let α := retW.appArg!
+        if let some u ← try
+            let lvl ← getLevel α
+            match lvl with
+            | .succ u' => if !u'.hasParam then pure (some u') else pure none
+            | _ => pure none
+          catch _ => pure none then
+          cands := cands.push ("fun _ => none", mkApp (.const ``Option.none [u]) α)
+      else if retW.isAppOfArity ``List 1 then
+        let α := retW.appArg!
+        if let some u ← try
+            let lvl ← getLevel α
+            match lvl with
+            | .succ u' => if !u'.hasParam then pure (some u') else pure none
+            | _ => pure none
+          catch _ => pure none then
+          cands := cands.push ("fun _ => []", mkApp (.const ``List.nil [u]) α)
+      else if retW.isAppOfArity ``Array 1 then
+        let α := retW.appArg!
+        if let some u ← try
+            let lvl ← getLevel α
+            match lvl with
+            | .succ u' => if !u'.hasParam then pure (some u') else pure none
+            | _ => pure none
+          catch _ => pure none then
+          cands := cands.push ("fun _ => #[]", mkApp (.const ``Array.empty [u]) α)
+      -- Alpha-invariant identity projection mutant by 1-based explicit parameter position
+      let mut addedId := false
+      let mut expPos : Nat := 0
+      for fv in fvars do
+        let d ← fv.fvarId!.getDecl
+        if d.binderInfo == .default then
+          expPos := expPos + 1
+          if !addedId && (← try isDefEq d.type ret catch _ => pure false) then
+            cands := cands.push (s!"arg#{expPos} (id)", fv)
+            addedId := true
+      let mut out : Array (String × Expr) := #[]
+      for (lbl, body) in cands do
+        let okOpt : Option Expr ← try
+          let lam ← mkLambdaFVars fvars body
+          let lam ← instantiateMVars lam
+          if lam.hasExprMVar || lam.hasLevelMVar || lam.hasFVar then
+            pure none
+          else
+            let _ ← check lam
+            let lamTy ← inferType lam
+            if !(← isDefEq lamTy di.type) then
+              pure none
+            else if ← isDefEq di.value lam then
+              -- Skip degenerate mutants that are already definitionally equal to the real function!
+              pure none
+            else
+              pure (some lam)
+        catch _ => pure none
+        if let some lam := okOpt then
+          out := out.push (lbl, lam)
+      return out
+  match ← (action.run'.run ctx st).toIO' with
+  | .ok (arr, _) => pure arr
+  | .error _ => pure #[]
+
+/-- Auto-SW4 Refusal Check (`realDef := mutExpr`) for an automatically synthesized mutant term.
+    Follows the exact SW0/SW4 contract as `checkDefRefusalIO`:
+      1. `refuted`: `Meta.check` verified `¬ T[realDef := mutExpr]`
+      2. `bypassed`: `Meta.check` verified `T → T[realDef := mutExpr]`
+      3. `inconclusive`: neither direction closed within budget -/
+def checkExprRefusalIO (env : Environment) (thmTy : Expr) (realDef : Name) (mutExpr : Expr)
+    (isTargetPropDef : Name → Bool) : IO RefusalOutcome := do
+  let some (.defnInfo di) := env.find? realDef | return .invalidType
+  if !di.levelParams.isEmpty then return .inconclusive
+  -- Verify `mutExpr` is closed, well-typed, and definitionally compatible with `di.type` BEFORE substitution/betaReduce!
+  let mutTypeOk ← runMetaBoolIO env 300 do
+    if mutExpr.hasExprMVar || mutExpr.hasLevelMVar || mutExpr.hasFVar then
+      return false
+    let _ ← check mutExpr
+    let mTy ← inferType mutExpr
+    isDefEq mTy di.type
+  if !mutTypeOk then
+    return .invalidType
+  let expandedTy ← expandPropDefsIO env thmTy realDef isTargetPropDef
+  let lvlInsts := collectConstLevels realDef expandedTy
+  if lvlInsts.size != 1 || !lvlInsts[0]!.isEmpty then
+    return .inconclusive
+  let replacedRaw := expandedTy.replace fun sub =>
+    match sub with
+    | .const c _ => if c == realDef then some mutExpr else none
+    | _ => none
+  let replacedTy ← do
+    let initHb ← IO.getNumHeartbeats
+    let ctx : Core.Context := {
+      fileName := "<auto-sw4-beta>"
+      fileMap := default
+      maxHeartbeats := 300 * 1000
+      initHeartbeats := initHb
+    }
+    let st : Core.State := { env := env }
+    match ← ((Core.betaReduce replacedRaw).run ctx st).toIO' with
+    | .ok (e, _) => pure e
+    | .error _ => pure replacedRaw
+  let typeOk ← runMetaBoolIO env 300 (do let _ ← check replacedTy; return true)
+  if !typeOk then
+    return .invalidType
+  if ← runMetaBoolIO env 500 (tryProveNegation replacedTy) then
+    return .refuted
+  if ← runMetaBoolIO env 500 (proveConditionalReplacement expandedTy replacedTy none) then
     return .bypassed
   return .inconclusive
 

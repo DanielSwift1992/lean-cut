@@ -137,6 +137,9 @@ def elabLeanCutSeam : CommandElab := fun stx => do
     lines := lines.push s!"  claim [{cs.status}] {displayName cs.claim}: {cs.detail}"
   for rs in seam.refusalStatuses do
     lines := lines.push s!"  refusal [{rs.status}] {displayName rs.targetDef} := {displayName rs.badDef}: {rs.detail}"
+  for am in seam.autoMutantChecks do
+    if !am.survivedMutants.isEmpty then
+      lines := lines.push s!"  auto-sw4 [SURVIVED] {displayName am.defName}: {am.survivedMutants.toList}"
   let summary := String.intercalate "\n" lines.toList
 
   let allFails := audit.failReasons ++ seam.failReasons

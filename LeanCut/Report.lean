@@ -24,6 +24,17 @@ def printAuditReport (res : AuditResult) : IO Unit := do
         if row.topLevelFalls.isEmpty then ""
         else s!"  (e.g. {String.intercalate ", " (row.topLevelFalls.map displayName).toList})"
       IO.println s!"    - drop {row.dependency} [{row.category}]: {row.fallsCount} fall, {row.standsCount} stand{topS}"
+  let interestingCuts := res.axiomCut.filter fun c => c.inheritedCount > 0 || c.phantomRootCount > 0
+  if !interestingCuts.isEmpty then
+    IO.println "\n[AXIOM-CUT] LOCAL AXIOM ROOTS & PHANTOM CASCADES"
+    for c in interestingCuts do
+      let phTag := if c.phantomRootCount > 0 then s!"  |  PHANTOM ROOTS (removable by shortcut): {c.phantomRootCount}" else ""
+      IO.println s!"    * {c.axiomName}: {c.totalAffected} total ({c.inheritedCount} inherited from {c.rootCount} local root(s)){phTag}"
+      for r in c.topRoots.extract 0 (min 4 c.topRoots.size) do
+        let tag := match r.shortcutTactic with
+          | some tac => s!"  [PHANTOM: `{tac}` drops {c.axiomName}!]"
+          | none => ""
+        IO.println s!"        - {displayName r.theoremName} ({r.module}): feeds {r.downstreamAffected} downstream{tag}"
 
   IO.println "\n[LEVEL 1] SPEC DEGENERACY, SEMANTIC CUT & TRUST BOUNDARY"
   let axPairs := res.axiomFootprint.map fun a => s!"{a.axiomName}={a.count}"
@@ -152,6 +163,15 @@ def printSeamReport (s : SeamReport) : IO Unit := do
       let mark := if rs.status == "REFUTED" then "+" else if rs.status == "INCONCLUSIVE" then "~" else "!"
       IO.println s!"    {mark} [{rs.status}] {displayName rs.targetDef} := {displayName rs.badDef}: {rs.detail}"
 
+  if !s.autoMutantChecks.isEmpty then
+    IO.println "\n[AUTO-SW4] AUTOMATIC DEGENERATE MUTANT PROBES (zero-config spec identification):"
+    for am in s.autoMutantChecks do
+      let mark := if !am.survivedMutants.isEmpty then "~" else "+"
+      let survS := if am.survivedMutants.isEmpty then "" else s!"  SURVIVED={am.survivedMutants.toList}"
+      let refS := if am.refutedMutants.isEmpty then "" else s!"  refuted={am.refutedMutants.toList}"
+      let incS := if am.inconclusiveMutants.isEmpty then "" else s!"  inconclusive={am.inconclusiveMutants.toList}"
+      IO.println s!"    {mark} {displayName am.defName} ({am.coveringCount} thm(s)):{survS}{refS}{incS}"
+
   if !s.trustEscapes.isEmpty then
     IO.println "\n[EXEC-TRUST-ESCAPE] Reachable runtime escapes on the execution path:"
     for item in s.trustEscapes.extract 0 (min 20 s.trustEscapes.size) do
@@ -228,6 +248,15 @@ def buildAuditMarkdown (res : AuditResult) : String := Id.run do
     for row in res.priceLedger do
       lines := lines.push s!"| `{row.dependency}` | {row.category} | {row.fallsCount} | {row.standsCount} |"
     lines := lines.push ""
+  let mdCuts := res.axiomCut.filter fun c => c.phantomRootCount > 0 || c.inheritedCount > 0
+  if !mdCuts.isEmpty then
+    lines := lines.push "## Axiom Cut (Local Roots & Phantom Cascades)"
+    for c in mdCuts do
+      lines := lines.push s!"- `{c.axiomName}`: {c.totalAffected} total ({c.inheritedCount} inherited from {c.rootCount} local roots, {c.phantomRootCount} phantom)"
+      for r in c.topRoots.extract 0 (min 3 c.topRoots.size) do
+        let ph := match r.shortcutTactic with | some tac => s!" (**PHANTOM**: `{tac}` drops `{c.axiomName}`)" | none => ""
+        lines := lines.push s!"  - `{displayName r.theoremName}`: feeds {r.downstreamAffected} downstream{ph}"
+    lines := lines.push ""
   if let some s := res.seam then
     lines := lines.push "## Execution-to-Proof Seam Cut"
     lines := lines.push ""
@@ -240,6 +269,9 @@ def buildAuditMarkdown (res : AuditResult) : String := Id.run do
       lines := lines.push s!"- `CLAIM-{cs.status}`: `{displayName cs.claim}` ({cs.detail})"
     for rs in s.refusalStatuses do
       lines := lines.push s!"- `REFUSAL-{rs.status}`: `{displayName rs.targetDef} := {displayName rs.badDef}` ({rs.detail})"
+    for am in s.autoMutantChecks do
+      if !am.survivedMutants.isEmpty then
+        lines := lines.push s!"- `AUTO-MUTANT-SURVIVED`: `{displayName am.defName}` ({am.coveringCount} thm(s)) admits `{am.survivedMutants.toList}`"
     for item in s.trustEscapes.extract 0 (min 20 s.trustEscapes.size) do
       lines := lines.push s!"- `EXEC-TRUST-ESCAPE`: `{displayName item.defName}` ({String.intercalate ", " item.reasons.toList}) via `{String.intercalate " -> " item.callPath.toList}`"
     for item in s.parametricSpecs.extract 0 (min 20 s.parametricSpecs.size) do

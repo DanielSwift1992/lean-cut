@@ -4,7 +4,7 @@ open Lean
 
 namespace LeanCut
 
-def version : String := "1.2.0"
+def version : String := "1.3.0"
 
 def hasSubstr (s sub : String) : Bool :=
   (s.splitOn sub).length > 1
@@ -236,6 +236,33 @@ structure ShortcutProofHit where
   droppedAxioms : Array String := #[]
   deriving ToJson, FromJson, Inhabited
 
+structure AxiomRootEntry where
+  theoremName : String
+  module : String
+  downstreamAffected : Nat
+  shortcutDropsAxiom : Bool := false
+  shortcutTactic : Option String := none
+  deriving ToJson, FromJson, Inhabited
+
+structure AxiomCutEntry where
+  axiomName : String
+  category : String
+  totalAffected : Nat
+  inheritedCount : Nat
+  rootCount : Nat
+  phantomRootCount : Nat := 0
+  topRoots : Array AxiomRootEntry := #[]
+  deriving ToJson, FromJson, Inhabited
+
+structure AutoMutantSummary where
+  defName : String
+  module : String
+  coveringCount : Nat
+  survivedMutants : Array String := #[]
+  refutedMutants : Array String := #[]
+  inconclusiveMutants : Array String := #[]
+  deriving ToJson, FromJson, Inhabited
+
 structure BottleneckEntry where
   theoremName : String
   downstream : Nat
@@ -341,6 +368,7 @@ structure SeamReport where
   parametricSpecs : Array SeamParametricItem
   claimStatuses : Array SeamClaimStatus
   refusalStatuses : Array SeamRefusalStatus := #[]
+  autoMutantChecks : Array AutoMutantSummary := #[]
   strictBoundary : Bool := false
   allowedPremises : Array String := #[]
   allowedEscapes : Array String := #[]
@@ -352,7 +380,7 @@ structure AxiomCount where
   deriving ToJson, FromJson, Inhabited
 
 structure AuditResult where
-  schema : String := "lean-cut-certificate/v6"
+  schema : String := "lean-cut-certificate/v7"
   label : String
   verdict : String
   certificateSha256 : String
@@ -365,6 +393,7 @@ structure AuditResult where
   declaredAxiomCount : Nat
   axiomFootprint : Array AxiomCount
   priceLedger : Array PriceRow
+  axiomCut : Array AxiomCutEntry := #[]
   sorryHits : Array String
   customAxiomHits : Array CustomAxiomHit
   nativeDecideHits : Array String
