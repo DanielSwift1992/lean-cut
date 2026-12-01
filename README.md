@@ -31,7 +31,7 @@ To use `#lean_cut_seam` or `lake exe lean-cut` with your project's exact Lean to
 [[require]]
 name = "lean-cut"
 git = "https://github.com/DanielSwift1992/lean-cut"
-rev = "v1.0.0"
+rev = "v1.0.1"
 ```
 
 ## Quick start
@@ -85,7 +85,7 @@ If running directly from a clone of `lean-cut`, replace `lake exe lean-cut` with
 Ensure your target Lean project is built in a prior step, then run:
 
 ```yaml
-- uses: DanielSwift1992/lean-cut@v1.0.0
+- uses: DanielSwift1992/lean-cut@v1.0.1
   with:
     project: .
     modules: MyProject

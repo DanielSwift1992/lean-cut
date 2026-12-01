@@ -29,3 +29,12 @@ jobs:
           ELAN_TOOLCHAIN: "leanprover/lean4:${{ matrix.lean }}"
         run: |
           lake test
+      - name: Smoke-test composite GitHub Action
+        uses: ./
+        env:
+          ELAN_TOOLCHAIN: "leanprover/lean4:${{ matrix.lean }}"
+        with:
+          project: .
+          modules: LeanCut
+          strict: "false"
+          no-semantic: "true"

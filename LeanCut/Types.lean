@@ -4,7 +4,7 @@ open Lean
 
 namespace LeanCut
 
-def version : String := "1.0.0"
+def version : String := "1.0.1"
 
 def hasSubstr (s sub : String) : Bool :=
   (s.splitOn sub).length > 1

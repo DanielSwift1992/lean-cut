@@ -1,5 +1,5 @@
 name = "lean-cut"
-version = "1.0.0"
+version = "1.0.1"
 defaultTargets = ["lean-cut"]
 testDriver = "lean_cut_tests"
 

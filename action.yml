@@ -1,5 +1,8 @@
 name: "lean-cut"
-description: "Native Lean 4 kernel-term auditor, execution-to-proof seam checker, PR diff gate, and typeclass weakener"
+description: "Audit Lean 4 proofs for dependencies, unused hypotheses, and spec seams"
+branding:
+  icon: "scissors"
+  color: "blue"
 inputs:
   project:
     description: "Path to the already-built Lean 4 project directory"
@@ -14,21 +17,21 @@ inputs:
     required: false
     default: ""
   entry:
-    description: "Optional space-separated entrypoint def(s) for execution-to-proof seam cut"
+    description: "Optional space-separated entrypoint def(s) for execution-to-proof seam check"
     required: false
     default: ""
   strict-boundary:
-    description: "Treat uncovered executable defs, disconnected specs, and parametric specs as FAIL (true/false)"
+    description: "Treat uncovered defs, disconnected/parametric specs, and inconclusive refusals as FAIL (true/false)"
     required: false
     default: "false"
   label:
-    description: "Display label for the report and Cut Certificate"
+    description: "Display label for the audit report"
     required: false
     default: ""
   cert:
-    description: "Output path for the Cut Certificate JSON"
+    description: "Output path for the JSON audit report"
     required: false
-    default: "lean-cut-certificate.json"
+    default: "lean-cut-report.json"
   markdown:
     description: "Output path for the Markdown summary"
     required: false
@@ -49,63 +52,94 @@ inputs:
     description: "Skip MetaM semantic probes (true/false)"
     required: false
     default: "false"
+outputs:
+  cert-path:
+    description: "Path to the generated JSON audit report"
+    value: ${{ steps.run.outputs.cert-path }}
+  markdown-path:
+    description: "Path to the generated Markdown summary"
+    value: ${{ steps.run.outputs.markdown-path }}
 runs:
   using: "composite"
   steps:
-    - name: Build and run lean-cut
+    - id: run
+      name: Build and run lean-cut
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_MODULES: ${{ inputs.modules }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_ENTRY: ${{ inputs.entry }}
+        INPUT_STRICT_BOUNDARY: ${{ inputs.strict-boundary }}
+        INPUT_LABEL: ${{ inputs.label }}
+        INPUT_CERT: ${{ inputs.cert }}
+        INPUT_MARKDOWN: ${{ inputs.markdown }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_ALLOW_BV_DECIDE: ${{ inputs.allow-bv-decide }}
+        INPUT_ALLOW_NATIVE_DECIDE: ${{ inputs.allow-native-decide }}
+        INPUT_NO_SEMANTIC: ${{ inputs.no-semantic }}
       run: |
         set -euo pipefail
-        PROJ_DIR="$(cd "${{ inputs.project }}" && pwd)"
-        if [ -f "$PROJ_DIR/lean-toolchain" ]; then
-          export ELAN_TOOLCHAIN="$(tr -d '[:space:]' < "$PROJ_DIR/lean-toolchain")"
+        PROJ_DIR="$(cd "$INPUT_PROJECT" && pwd)"
+        if [ -z "${ELAN_TOOLCHAIN:-}" ] && [ -f "$PROJ_DIR/lean-toolchain" ]; then
+          ELAN_TOOLCHAIN="$(tr -d '[:space:]' < "$PROJ_DIR/lean-toolchain")"
+          export ELAN_TOOLCHAIN
         fi
-        (cd "${{ github.action_path }}" && lake build lean-cut)
-        BIN="${{ github.action_path }}/.lake/build/bin/lean-cut"
+        (cd "$ACTION_PATH" && lake build lean-cut)
+        BIN="$ACTION_PATH/.lake/build/bin/lean-cut"
 
         SUBCMD="audit"
-        if [ -n "${{ inputs.manifest }}" ] || [ -n "${{ inputs.entry }}" ] || [ -f "$PROJ_DIR/lean-cut.toml" ]; then
+        if [ -n "$INPUT_MANIFEST" ] || [ -n "$INPUT_ENTRY" ] || [ -f "$PROJ_DIR/lean-cut.toml" ]; then
           SUBCMD="seam"
         fi
 
         EXTRA_FLAGS=()
-        if [ -n "${{ inputs.manifest }}" ]; then
-          EXTRA_FLAGS+=(--manifest "${{ inputs.manifest }}")
+        if [ -n "$INPUT_MANIFEST" ]; then
+          EXTRA_FLAGS+=(--manifest "$INPUT_MANIFEST")
         fi
-        if [ -n "${{ inputs.label }}" ]; then
-          EXTRA_FLAGS+=(--label "${{ inputs.label }}")
+        if [ -n "$INPUT_LABEL" ]; then
+          EXTRA_FLAGS+=(--label "$INPUT_LABEL")
         fi
-        if [ -n "${{ inputs.entry }}" ]; then
-          # shellcheck disable=SC2206
-          for E in ${{ inputs.entry }}; do
+        if [ -n "$INPUT_ENTRY" ]; then
+          IFS=' ' read -ra ENTRY_ARR <<< "$INPUT_ENTRY"
+          for E in ${ENTRY_ARR[@]+"${ENTRY_ARR[@]}"}; do
             EXTRA_FLAGS+=(--entry "$E")
           done
         fi
-        if [ "${{ inputs.strict-boundary }}" = "true" ]; then
+        if [ "$INPUT_STRICT_BOUNDARY" = "true" ]; then
           EXTRA_FLAGS+=(--strict-boundary)
         fi
-        if [ "${{ inputs.strict }}" = "true" ]; then
+        if [ "$INPUT_STRICT" = "true" ]; then
           EXTRA_FLAGS+=(--strict)
         fi
-        if [ "${{ inputs.allow-bv-decide }}" = "true" ]; then
+        if [ "$INPUT_ALLOW_BV_DECIDE" = "true" ]; then
           EXTRA_FLAGS+=(--allow-bv-decide)
         fi
-        if [ "${{ inputs.allow-native-decide }}" = "true" ]; then
+        if [ "$INPUT_ALLOW_NATIVE_DECIDE" = "true" ]; then
           EXTRA_FLAGS+=(--allow-native-decide)
         fi
-        if [ "${{ inputs.no-semantic }}" = "true" ]; then
+        if [ "$INPUT_NO_SEMANTIC" = "true" ]; then
           EXTRA_FLAGS+=(--no-semantic)
         fi
 
+        MODULES_ARR=()
+        if [ -n "$INPUT_MODULES" ]; then
+          IFS=' ' read -ra MODULES_ARR <<< "$INPUT_MODULES"
+        fi
+
         RC=0
-        # shellcheck disable=SC2086
         "$BIN" "$SUBCMD" \
           --project "$PROJ_DIR" \
-          --cert "${{ inputs.cert }}" \
-          --markdown "${{ inputs.markdown }}" \
-          "${EXTRA_FLAGS[@]}" \
-          ${{ inputs.modules }} || RC=$?
-        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "${{ inputs.markdown }}" ]; then
-          cat "${{ inputs.markdown }}" >> "$GITHUB_STEP_SUMMARY"
+          --cert "$INPUT_CERT" \
+          --markdown "$INPUT_MARKDOWN" \
+          ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
+          ${MODULES_ARR[@]+"${MODULES_ARR[@]}"} || RC=$?
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          printf 'cert-path=%s\nmarkdown-path=%s\n' "$INPUT_CERT" "$INPUT_MARKDOWN" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_MARKDOWN" ]; then
+          cat "$INPUT_MARKDOWN" >> "$GITHUB_STEP_SUMMARY"
         fi
         exit "$RC"
