@@ -6,8 +6,8 @@ Lean 4 auditor for proof dependencies, unused hypotheses, and selected specifica
 
 ## What it checks
 
-- **Trust and dependencies:** Axiom usage (`sorryAx`, custom axioms, `native_decide`, `bv_decide`, `Classical.choice`, `propext`, `Quot.sound`), dependency counts ("what stands if you drop X"), runtime escapes (`unsafe`, `@[implemented_by]`, `@[extern]`), and proof-term size/graph metrics.
-- **Binders and hypotheses:** Direct and transitive unused `Prop` hypotheses (including `Prop` typeclass binders, separated from `instance` declarations), unused structure fields, and bounded `Meta.check`-backed probes for vacuous premises, tautological goals, and redundant logical `Prop` hypotheses (both explicit `(h : P)` and non-typeclass implicit `{h : P}`).
+- **Trust and dependencies:** Axiom usage (`sorryAx`, custom axioms, `native_decide`, `bv_decide`, `Classical.choice`, `propext`, `Quot.sound`), dependency counts ("what stands if you drop X"), runtime escapes (`unsafe`, `@[implemented_by]`, `@[extern]`), proof-term size/graph metrics, and kernel-verified `SHORTCUT-PROOF` detection (`rfl`, `assumption`, closed `decide`, `omega`) that flags bloated or over-axiomatized proofs admitting a direct shorter or axiom-lighter proof.
+- **Binders and hypotheses:** Direct and transitive unused `Prop` hypotheses (including `Prop` typeclass binders, separated from `instance` declarations, with `sorryAx`-tainted theorems filtered out of secondary Level 2 noise), unused structure fields, and bounded `Meta.check`-backed probes for vacuous premises, tautological goals, and redundant logical `Prop` hypotheses (both explicit `(h : P)` and non-typeclass implicit `{h : P}`).
 - **Execution seam and diffs:** Reachability from executable entrypoints to covering theorems, bounded parametricity probes (`T → ∀ f, T[d := f]`), explicit counterexample refusals (`TargetDef := BadStubDef`), and cross-commit JSON report diffs (`diff`) for statement/helper changes and regressions.
 
 Some findings (such as `opaque` definitions, tautologies, or constant predicates) can be intentional depending on the codebase; `lean-cut` surfaces them for review or policy gating.
@@ -31,7 +31,7 @@ To use `#lean_cut_seam` or `lake exe lean-cut` with your project's exact Lean to
 [[require]]
 name = "lean-cut"
 git = "https://github.com/DanielSwift1992/lean-cut"
-rev = "v1.1.0"
+rev = "v1.2.0"
 ```
 
 ## Quick start
@@ -85,7 +85,7 @@ If running directly from a clone of `lean-cut`, replace `lake exe lean-cut` with
 Ensure your target Lean project is built in a prior step, then run:
 
 ```yaml
-- uses: DanielSwift1992/lean-cut@v1.1.0
+- uses: DanielSwift1992/lean-cut@v1.2.0
   with:
     project: .
     modules: MyProject
@@ -99,7 +99,7 @@ If `lean-cut.toml` exists in `project` (or `manifest` / `entry` is set), the act
 ## Guarantees and limits
 
 - **What is checked directly from `.olean` / `Environment` terms:** Axiom dependencies (`Lean.collectAxioms`), per-axiom dependency counts (measuring current proof terms; a theorem that depends on an axiom may still have an alternative proof without it), binder liveness, structure field projections, call-graph reachability from `entries`, target runtime escapes, and alpha-invariant statement/helper fingerprints.
-- **What positive witnesses mean:** Findings of `SEMANTIC-VACUOUS`, `TAUTOLOGY-GOAL`, `SEMANTIC-REDUNDANT`, `PARAMETRIC-SPEC`, and the refusal statuses `BYPASSED` and `REFUTED` are backed by concrete proof terms accepted by `Lean.Meta.check`.
+- **What positive witnesses mean:** Findings of `SEMANTIC-VACUOUS`, `TAUTOLOGY-GOAL`, `SEMANTIC-REDUNDANT`, `PARAMETRIC-SPEC`, and the refusal statuses `BYPASSED` and `REFUTED` are backed by concrete proof terms accepted by `Lean.Meta.check`. Findings of `SHORTCUT-PROOF` are verified by Lean's kernel (`Lean.addDecl` in an isolated state) on the exact original theorem type and universe parameters, rejecting any candidate that adds an axiom.
 - **What a clean run does *not* prove:**
   - A successful replacement probe (`T → ∀ f, T[d := f]`) demonstrates parametricity. An unsuccessful probe is inconclusive; it does not establish specification strength or completeness. `VERIFIED-BRIDGE` means no issues were detected by the implemented checks and no parametricity witness was found.
   - Absence of `SEMANTIC-VACUOUS` or `SEMANTIC-REDUNDANT` does not prove premise satisfiability, non-redundancy, or call-site transfer of preconditions.

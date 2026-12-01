@@ -942,6 +942,12 @@ def extractFromEnv (env : Environment) (targetPrefixes : Array Name)
           hasSubstr a "._native.native_decide." || hasSubstr a "._native.bv_decide."
         let (unsafeD, implD, extD) := lookupTrustLeaks env trustCache (tConsts ++ pConsts)
         let isInst ← try Lean.Meta.isInstance name catch _ => pure false
+        let shortcutRes? ←
+          if runSemantic && !axStrs.contains "sorryAx" && !semRes.vacuousPremises &&
+             !semRes.tautologyGoal && !isInst && (dagN >= 40 || !axStrs.isEmpty) then
+            LeanCut.Semantic.checkShortcutProofIO env name ti.levelParams ti.type dagN axStrs
+          else
+            pure none
         let (startLine, endLine) ← match ← Lean.findDeclarationRanges? name with
           | some dr => pure (some dr.range.pos.line, some dr.range.endPos.line)
           | none => pure (none, none)
@@ -979,6 +985,9 @@ def extractFromEnv (env : Environment) (targetPrefixes : Array Name)
           axioms := axStrs
           proofConsts := pConsts.map (·.toString)
           typeConsts := tConsts.map (·.toString)
+          shortcutTactic := shortcutRes?.map (·.tactic)
+          shortcutDag := match shortcutRes? with | some s => s.shortcutDag | none => 0
+          shortcutDroppedAxioms := match shortcutRes? with | some s => s.droppedAxioms | none => #[]
         }
       | .defnInfo di =>
         rawCount := rawCount + 1

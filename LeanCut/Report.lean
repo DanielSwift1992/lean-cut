@@ -105,6 +105,16 @@ def printAuditReport (res : AuditResult) : IO Unit := do
 
   IO.println "\n[LEVEL 3] PROOF TERM SIZE & DEPENDENCY GRAPH"
   IO.println s!"    Total DAG nodes: {res.totalDag}  |  Total tree nodes: {res.totalTree}  |  Global ratio: {fmtTenths res.globalRatioTenths}x"
+  if !res.shortcutProofHits.isEmpty then
+    IO.println s!"    Kernel-verified shorter / axiom-lighter proofs (SHORTCUT-PROOF): {res.shortcutProofHits.size}"
+    for h in res.shortcutProofHits.extract 0 (min 20 res.shortcutProofHits.size) do
+      let ratioS := if h.shortcutDag > 0 && h.origDag > h.shortcutDag then
+        s!" ({fmtTenths ((h.origDag * 10) / h.shortcutDag)}x smaller)"
+      else ""
+      let dropS := if h.droppedAxioms.isEmpty then "" else s!"  [drops axioms: {h.droppedAxioms.toList}]"
+      IO.println s!"      ~ SHORTCUT-PROOF: {displayName h.theoremName} ({h.module}): `{h.tactic}` DAG {h.origDag} -> {h.shortcutDag}{ratioS}{dropS}"
+    if res.shortcutProofHits.size > 20 then
+      IO.println s!"      ... and {res.shortcutProofHits.size - 20} more"
   if !res.topBlowups.isEmpty then
     IO.println "    Top blowup ratios (DAG >= 50) + hotspot subterm:"
     for b in res.topBlowups do
@@ -203,6 +213,12 @@ def buildAuditMarkdown (res : AuditResult) : String := Id.run do
   if !res.warnReasons.isEmpty then
     lines := lines.push "## Warnings"
     for x in res.warnReasons do lines := lines.push s!"- {x}"
+    lines := lines.push ""
+  if !res.shortcutProofHits.isEmpty then
+    lines := lines.push "## Shortcut Proofs (Kernel-Verified)"
+    for h in res.shortcutProofHits.extract 0 (min 20 res.shortcutProofHits.size) do
+      let dropS := if h.droppedAxioms.isEmpty then "" else s!" (drops `{h.droppedAxioms.toList}`)"
+      lines := lines.push s!"- `SHORTCUT-PROOF`: `{displayName h.theoremName}` -> `{h.tactic}` (DAG {h.origDag} -> {h.shortcutDag}){dropS}"
     lines := lines.push ""
   if !res.priceLedger.isEmpty then
     lines := lines.push "## What Stands If You Drop X"

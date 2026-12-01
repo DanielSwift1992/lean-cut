@@ -4,7 +4,7 @@ open Lean
 
 namespace LeanCut
 
-def version : String := "1.1.0"
+def version : String := "1.2.0"
 
 def hasSubstr (s sub : String) : Bool :=
   (s.splitOn sub).length > 1
@@ -126,6 +126,9 @@ structure TheoremAudit where
   axioms : Array String
   proofConsts : Array String
   typeConsts : Array String
+  shortcutTactic : Option String := none
+  shortcutDag : Nat := 0
+  shortcutDroppedAxioms : Array String := #[]
   deriving ToJson, FromJson, Inhabited
 
 structure SeamManifest where
@@ -222,6 +225,15 @@ structure UnusedStructHit where
   unused : Array String
   transitive : Bool
   dagNodes : Nat := 0
+  deriving ToJson, FromJson, Inhabited
+
+structure ShortcutProofHit where
+  theoremName : String
+  module : String
+  tactic : String
+  origDag : Nat
+  shortcutDag : Nat
+  droppedAxioms : Array String := #[]
   deriving ToJson, FromJson, Inhabited
 
 structure BottleneckEntry where
@@ -340,7 +352,7 @@ structure AxiomCount where
   deriving ToJson, FromJson, Inhabited
 
 structure AuditResult where
-  schema : String := "lean-cut-certificate/v5"
+  schema : String := "lean-cut-certificate/v6"
   label : String
   verdict : String
   certificateSha256 : String
@@ -370,6 +382,7 @@ structure AuditResult where
   transitiveUnusedImplicitProp : Array TransitiveUnusedHit
   unusedInstanceProp : Array UnusedPropHit
   structFieldHits : Array UnusedStructHit
+  shortcutProofHits : Array ShortcutProofHit := #[]
   totalDag : Nat
   totalTree : Nat
   globalRatioTenths : Nat

@@ -778,6 +778,203 @@ end V11Demo
   finally
     rmTree tmp
 
+def testV12ShortcutAndSorryFilter (bin : System.FilePath) : IO Unit := do
+  let tmp := System.FilePath.mk "/tmp/leancut_test_v12"
+  rmTree tmp
+  IO.FS.createDirAll tmp
+  try
+    let demoFile := tmp / "V12Demo.lean"
+    let demoSrc := String.intercalate "\n" [
+      "namespace V12Demo",
+      "",
+      "structure PairBox where",
+      "  a : Nat",
+      "  b : Nat",
+      "",
+      "-- 1. Proof needlessly uses Classical.choice when `rfl` proves it directly (0 axioms)",
+      "theorem rfl_drops_classical (n : Nat) : n + 0 = n := by",
+      "  cases Classical.em (n = 0) with",
+      "  | inl _ => rfl",
+      "  | inr _ => rfl",
+      "",
+      "-- 2. Universe-polymorphic theorem needlessly using Classical.choice when `rfl` proves it",
+      "theorem poly_rfl_drops_classical.{u} {α : Type u} (x : α) : x = x := by",
+      "  cases Classical.em True with",
+      "  | inl _ => rfl",
+      "  | inr _ => rfl",
+      "",
+      "-- 3. Closed proposition using Classical.choice when `decide` proves it with 0 axioms",
+      "theorem decide_drops_classical : ∀ x : Fin 4, x.val < 4 := by",
+      "  cases Classical.em True with",
+      "  | inl _ => intro x; exact x.isLt",
+      "  | inr _ => intro x; exact x.isLt",
+      "",
+      "-- 4. Arithmetic theorem using Classical.choice when `omega` proves it constructively (0 axioms)",
+      "theorem omega_drops_classical (a b c : Nat) (h : a ≤ b) : a + c ≤ b + c + 1 := by",
+      "  cases Classical.em (a = 0) with",
+      "  | inl _ => omega",
+      "  | inr _ => omega",
+      "",
+      "-- 5. Pure 0-axiom bloated proof (>= 40 DAG nodes) collapsing to `rfl` (>= 4x DAG compression)",
+      "theorem bloated_rfl_4x (a : Nat) : a + 0 = a := by",
+      "  have h1 : a + 0 = a := Nat.add_zero a",
+      "  have h2 : (a + 0) + 0 = a + 0 := Nat.add_zero (a + 0)",
+      "  have h3 : ((a + 0) + 0) + 0 = (a + 0) + 0 := Nat.add_zero ((a + 0) + 0)",
+      "  have h4 : a + 0 = (a + 0) + 0 := h2.symm",
+      "  have h5 : (a + 0) + 0 = ((a + 0) + 0) + 0 := h3.symm",
+      "  exact Eq.trans h4 (Eq.trans h5 (Eq.trans h3 (Eq.trans h2 h1)))",
+      "",
+      "-- 6. Clean small proofs & already-omega proofs must NOT trigger SHORTCUT-PROOF",
+      "theorem clean_small (n : Nat) : n + 0 = n := rfl",
+      "theorem already_omega (a b : Nat) (h : a ≤ b) : a + 1 ≤ b + 2 := by omega",
+      "",
+      "-- 6b. Adversarial indirect circularity via Decidable instance referencing the target theorem",
+      "--     MUST be rejected by transitive circularity check (never accepted as SHORTCUT-PROOF!)",
+      "inductive CircularProp : Prop where",
+      "  | intro : (∀ a b : Nat, a + b = b + a) → CircularProp",
+      "theorem circular_target : CircularProp := CircularProp.intro fun a b => by",
+      "  have h1 : a + 0 = a := Nat.add_zero a",
+      "  have h2 : b + 0 = b := Nat.add_zero b",
+      "  have h3 : (a + b) + 0 = a + b := Nat.add_zero (a + b)",
+      "  have h4 : (b + a) + 0 = b + a := Nat.add_zero (b + a)",
+      "  rw [← h3, ← h4, h3, h4, ← h1, ← h2, h1, h2]",
+      "  exact Nat.add_comm a b",
+      "instance instDecCircularProp : Decidable CircularProp := isTrue circular_target",
+      "",
+      "-- 6c. Large finite domains nested inside And / Exists / def wrapper MUST be skipped by `decide`",
+      "def BigDefProp : Prop := ∀ x : Fin 65536, x.val < 65536",
+      "theorem big_def_no_decide : BigDefProp := by",
+      "  cases Classical.em True with",
+      "  | inl _ => intro x; exact x.isLt",
+      "  | inr _ => intro x; exact x.isLt",
+      "theorem big_and_no_decide : True ∧ ∀ x : Fin 65536, x.val < 65536 := by",
+      "  cases Classical.em True with",
+      "  | inl _ => exact ⟨trivial, fun x => x.isLt⟩",
+      "  | inr _ => exact ⟨trivial, fun x => x.isLt⟩",
+      "theorem big_exists_no_decide : ∃ x : Fin 65536, x.val = 65535 := by",
+      "  cases Classical.em True with",
+      "  | inl _ => exact ⟨⟨65535, by decide⟩, rfl⟩",
+      "  | inr _ => exact ⟨⟨65535, by decide⟩, rfl⟩",
+      "",
+      "-- 7. `sorry`-tainted theorems must be caught in Level 1 (sorryHits) ONLY,",
+      "--    NOT flood Level 2 (unusedExplicitProp, transitiveUnusedExplicitProp, structFieldHits).",
+      "--    Notice `p.b` is genuinely unused in BOTH type and proof of `sorry_helper`!",
+      "theorem sorry_helper (p : PairBox) (h : p.a > 0) : p.a ≥ 0 := by sorry",
+      "theorem caller_of_sorry (p : PairBox) (h : p.a > 0) : p.a ≥ 0 := sorry_helper p h",
+      "",
+      "-- 8. Non-sorry unused explicit Prop AND unused struct field MUST still be caught in Level 2",
+      "theorem real_unused_prop (h : 1 = 1) (n : Nat) : n = n := rfl",
+      "theorem real_unused_field (p : PairBox) : p.a = p.a := rfl",
+      "",
+      "end V12Demo"
+    ]
+    IO.FS.writeFile demoFile demoSrc
+    let comp ← runCmd "lean" #["-R", tmp.toString, "-o", (tmp / "V12Demo.olean").toString, demoFile.toString] (cwd := some tmp)
+    check (comp.exitCode == 0) s!"failed to compile V12Demo.lean:\n{comp.stderr}"
+
+    let certPath := tmp / "v12_audit.json"
+    let r ← runCmd bin.toString #[
+      "audit", "--cert", certPath.toString, "--label", "v12-demo", "V12Demo"
+    ] (env := #[("LEAN_PATH", some tmp.toString)])
+    check (r.exitCode == 0) s!"audit V12Demo failed:\n{r.stderr}\n{r.stdout}"
+
+    let txt ← IO.FS.readFile certPath
+    let res : AuditResult ← match Json.parse txt >>= fromJson? with
+      | .ok v => pure v
+      | .error e => throw <| IO.userError s!"parse v12 cert failed: {e}"
+
+    -- Check SHORTCUT-PROOF positive hits
+    let findShortcut (n : String) := res.shortcutProofHits.find? fun h => h.theoremName == n
+    match findShortcut "V12Demo.rfl_drops_classical" with
+    | some h =>
+      check (h.tactic == "rfl") s!"expected rfl for rfl_drops_classical, got {h.tactic}"
+      check (h.droppedAxioms.contains "Classical.choice") s!"expected Classical.choice dropped, got {h.droppedAxioms}"
+    | none => throw <| IO.userError s!"missing SHORTCUT-PROOF for rfl_drops_classical; hits={res.shortcutProofHits.map (·.theoremName)}"
+
+    match findShortcut "V12Demo.poly_rfl_drops_classical" with
+    | some h =>
+      check (h.tactic == "rfl") s!"expected rfl for poly_rfl_drops_classical, got {h.tactic}"
+      check (h.droppedAxioms.contains "Classical.choice") s!"expected Classical.choice dropped for poly, got {h.droppedAxioms}"
+    | none => throw <| IO.userError "missing SHORTCUT-PROOF for universe-polymorphic poly_rfl_drops_classical"
+
+    match findShortcut "V12Demo.decide_drops_classical" with
+    | some h =>
+      check (h.tactic == "decide") s!"expected decide for decide_drops_classical, got {h.tactic}"
+      check (h.droppedAxioms.contains "Classical.choice") s!"expected Classical.choice dropped for decide, got {h.droppedAxioms}"
+    | none => throw <| IO.userError "missing SHORTCUT-PROOF for decide_drops_classical"
+
+    match findShortcut "V12Demo.omega_drops_classical" with
+    | some h =>
+      check (h.tactic == "omega") s!"expected omega for omega_drops_classical, got {h.tactic}"
+      check (h.droppedAxioms.contains "Classical.choice") s!"expected Classical.choice dropped for omega, got {h.droppedAxioms}"
+    | none => throw <| IO.userError s!"missing SHORTCUT-PROOF for omega_drops_classical; hits={res.shortcutProofHits.map (·.theoremName)}"
+
+    match findShortcut "V12Demo.bloated_rfl_4x" with
+    | some h =>
+      check (h.tactic == "rfl") s!"expected rfl for bloated_rfl_4x, got {h.tactic}"
+      check (h.droppedAxioms.isEmpty) s!"expected 0 dropped axioms for bloated_rfl_4x, got {h.droppedAxioms}"
+      check (h.origDag >= 40 && h.shortcutDag * 4 <= h.origDag)
+        s!"expected >=4x compression for bloated_rfl_4x, got {h.origDag} -> {h.shortcutDag}"
+    | none => throw <| IO.userError s!"missing SHORTCUT-PROOF for bloated_rfl_4x; hits={res.shortcutProofHits.map (·.theoremName)}"
+
+    -- Check SHORTCUT-PROOF negative controls (including adversarial indirect circularity via Decidable!)
+    check (findShortcut "V12Demo.clean_small").isNone "clean_small must not trigger SHORTCUT-PROOF"
+    check (findShortcut "V12Demo.already_omega").isNone "already_omega must not trigger SHORTCUT-PROOF"
+    check (findShortcut "V12Demo.sorry_helper").isNone "sorry_helper must not trigger SHORTCUT-PROOF"
+    check (findShortcut "V12Demo.circular_target").isNone
+      "indirect circularity via `instance : Decidable CircularProp := isTrue circular_target` must be rejected!"
+    check (findShortcut "V12Demo.big_def_no_decide").isNone
+      "def-wrapped Fin 65536 must be skipped by bounded decide guard"
+    check (findShortcut "V12Demo.big_and_no_decide").isNone
+      "And-nested Fin 65536 must be skipped by bounded decide guard"
+    check (findShortcut "V12Demo.big_exists_no_decide").isNone
+      "Exists over Fin 65536 must be skipped by bounded decide guard"
+
+    -- Check sorryAx Level 2 filter (with genuine unused struct field `p.b` control)
+    check (res.sorryHits.contains "V12Demo.sorry_helper") "sorry_helper must be in sorryHits"
+    check (res.sorryHits.contains "V12Demo.caller_of_sorry") "caller_of_sorry must be in sorryHits"
+    check (!(res.unusedExplicitProp.any fun h => h.theoremName == "V12Demo.sorry_helper"))
+      "sorry_helper must be filtered from unusedExplicitProp"
+    check (!(res.unusedExplicitProp.any fun h => h.theoremName == "V12Demo.caller_of_sorry"))
+      "caller_of_sorry must be filtered from unusedExplicitProp"
+    check (!(res.transitiveUnusedExplicitProp.any fun h => h.theoremName == "V12Demo.caller_of_sorry"))
+      "caller_of_sorry must be filtered from transitiveUnusedExplicitProp"
+    check (!(res.structFieldHits.any fun h => h.theoremName == "V12Demo.sorry_helper" || h.theoremName == "V12Demo.caller_of_sorry"))
+      "sorry-tainted theorems must be filtered from structFieldHits"
+    check (res.unusedExplicitProp.any fun h => h.theoremName == "V12Demo.real_unused_prop")
+      "non-sorry real_unused_prop must still be caught in unusedExplicitProp"
+    check (res.structFieldHits.any fun h => h.theoremName == "V12Demo.real_unused_field" && h.unused.contains "b")
+      "non-sorry real_unused_field must still be caught in structFieldHits (unused=[b])"
+
+    -- Check Diff NEW-SHORTCUT-PROOF and FIXED-SHORTCUT-PROOF
+    let baseClean : AuditResult := { res with shortcutProofHits := #[] }
+    let repNew := Diff.compareCertificates baseClean res
+    check (repNew.warnings.any fun w => w.tag == "NEW-SHORTCUT-PROOF") "diff must report NEW-SHORTCUT-PROOF"
+    let repFix := Diff.compareCertificates res baseClean
+    check (repFix.improvements.any fun w => w.tag == "FIXED-SHORTCUT-PROOF") "diff must report FIXED-SHORTCUT-PROOF"
+
+    -- Check legacy v5 JSON (missing `shortcutProofHits` key) loads cleanly via `loadCertificateFile`
+    -- and produces a clean `SCHEMA-MISMATCH` against v6!
+    let legacyPath := tmp / "legacy_v5.json"
+    let rawJson ← match Json.parse txt with
+      | .ok j => pure j
+      | .error e => throw <| IO.userError e
+    let legacyJson := match rawJson with
+      | .obj kvs =>
+        let kvs1 := (kvs.erase "shortcutProofHits").insert "schema" (Json.str "lean-cut-certificate/v5")
+        Json.obj kvs1
+      | other => other
+    IO.FS.writeFile legacyPath legacyJson.pretty
+    let loadedLegacy ← Diff.loadCertificateFile legacyPath
+    check (loadedLegacy.schema == "lean-cut-certificate/v5") "legacy v5 cert must preserve schema=v5"
+    let repLegacy := Diff.compareCertificates loadedLegacy res
+    check (repLegacy.verdict == "FAIL") "v5 vs v6 diff must FAIL"
+    check (repLegacy.regressions.any fun x => x.tag == "SCHEMA-MISMATCH") "v5 vs v6 diff must emit SCHEMA-MISMATCH"
+
+    IO.println "[PASS] testV12ShortcutAndSorryFilter"
+  finally
+    rmTree tmp
+
 def main : IO UInt32 := do
   let bin ← locateLeanCutBin
   IO.println s!"Running lean-cut v{LeanCut.version} native test suite using {bin}..."
@@ -789,5 +986,6 @@ def main : IO UInt32 := do
   testWeaken bin
   testInLeanSeamElab
   testV11Upgrades bin
-  IO.println "\nAll 8 native lean-cut test suites PASSED."
+  testV12ShortcutAndSorryFilter bin
+  IO.println "\nAll 9 native lean-cut test suites PASSED."
   return 0

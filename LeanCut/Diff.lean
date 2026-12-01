@@ -74,7 +74,8 @@ def compareCertificates (base head : AuditResult)
     ("FIXED-UNUSED-PROP", toSet (base.unusedExplicitProp.map (·.theoremName)), toSet (head.unusedExplicitProp.map (·.theoremName))),
     ("FIXED-TRANSITIVE-UNUSED-PROP", toSet (base.transitiveUnusedExplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedExplicitProp.map (·.theoremName))),
     ("FIXED-TYPECLASS", toSet (base.unusedImplicitProp.map (·.theoremName)), toSet (head.unusedImplicitProp.map (·.theoremName))),
-    ("FIXED-TRANSITIVE-TYPECLASS", toSet (base.transitiveUnusedImplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedImplicitProp.map (·.theoremName)))
+    ("FIXED-TRANSITIVE-TYPECLASS", toSet (base.transitiveUnusedImplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedImplicitProp.map (·.theoremName))),
+    ("FIXED-SHORTCUT-PROOF", toSet (base.shortcutProofHits.map (·.theoremName)), toSet (head.shortcutProofHits.map (·.theoremName)))
   ]
   for (tag, bs, hs) in fixSets do
     for t in setDiffSorted bs hs do
@@ -84,7 +85,8 @@ def compareCertificates (base head : AuditResult)
     ("NEW-SELF-IDENTITY", toSet base.selfIdentityHits, toSet head.selfIdentityHits),
     ("NEW-UNUSED-TYPECLASS", toSet (base.unusedImplicitProp.map (·.theoremName)), toSet (head.unusedImplicitProp.map (·.theoremName))),
     ("NEW-TRANSITIVE-TYPECLASS", toSet (base.transitiveUnusedImplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedImplicitProp.map (·.theoremName))),
-    ("NEW-UNUSED-STRUCT-FIELD", toSet (base.structFieldHits.map (·.theoremName)), toSet (head.structFieldHits.map (·.theoremName)))
+    ("NEW-UNUSED-STRUCT-FIELD", toSet (base.structFieldHits.map (·.theoremName)), toSet (head.structFieldHits.map (·.theoremName))),
+    ("NEW-SHORTCUT-PROOF", toSet (base.shortcutProofHits.map (·.theoremName)), toSet (head.shortcutProofHits.map (·.theoremName)))
   ]
   for (tag, bs, hs) in warnSets do
     for t in setDiffSorted hs bs do
@@ -273,12 +275,23 @@ def compareCertificates (base head : AuditResult)
     improvements := improvements
   }
 
+/-- Normalize legacy certificate JSON objects (e.g. `v5` reports from `v1.1.0` that predate
+    `shortcutProofHits`) so `loadCertificateFile` succeeds and `compareCertificates` emits a
+    clean `SCHEMA-MISMATCH` diagnostic instead of failing on a missing JSON key. -/
+private def normalizeLegacyCertJson (j : Json) : Json :=
+  match j with
+  | .obj _ =>
+    match j.getObjVal? "shortcutProofHits" with
+    | .ok _ => j
+    | .error _ => j.setObjVal! "shortcutProofHits" (Json.arr #[])
+  | other => other
+
 def loadCertificateFile (path : System.FilePath) : IO AuditResult := do
   let content ← IO.FS.readFile path
   match Json.parse content with
   | .error e => throw <| IO.userError s!"{path}: invalid JSON: {e}"
   | .ok j =>
-    match fromJson? (α := AuditResult) j with
+    match fromJson? (α := AuditResult) (normalizeLegacyCertJson j) with
     | .error e => throw <| IO.userError s!"{path}: invalid lean-cut certificate: {e}"
     | .ok cert => pure cert
 

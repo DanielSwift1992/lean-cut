@@ -698,4 +698,291 @@ def checkDefRefusalIO (env : Environment) (thmTy : Expr) (realDef badDef : Name)
     return .bypassed
   return .inconclusive
 
+structure ShortcutCheckResult where
+  tactic : String
+  shortcutDag : Nat
+  droppedAxioms : Array String := #[]
+  deriving Inhabited
+
+/-- Count distinct `Expr` subterms (DAG nodes), matching `Kernel.measureExpr`. -/
+def measureExprDag (e : Expr) : Nat :=
+  let rec go (e : Expr) (seen : Std.HashSet Expr) : Std.HashSet Expr :=
+    if seen.contains e then seen
+    else
+      let seen1 := seen.insert e
+      match e with
+      | .app f a => go a (go f seen1)
+      | .lam _ t b _ => go b (go t seen1)
+      | .forallE _ t b _ => go b (go t seen1)
+      | .letE _ t v b _ => go b (go v (go t seen1))
+      | .mdata _ b => go b seen1
+      | .proj _ _ b => go b seen1
+      | _ => seen1
+  (go e {}).size
+
+/-- True when `target` is reachable from `roots` through constant references in `env`
+    (checking both types and values of definitions, theorems, and opaques).
+    Blocks both direct AND indirect circularity (e.g. a `Decidable` instance whose proof
+    calls `target`, which `decide` could otherwise reuse to "re-prove" `target`). -/
+private def usesConstTransitively (env : Environment) (target : Name) (roots : Array Name) : Bool := Id.run do
+  let mut visited : Std.HashSet Name := {}
+  let mut stack : Array Name := roots
+  while !stack.isEmpty do
+    let cur := stack.back!
+    stack := stack.pop
+    if cur == target then
+      return true
+    if visited.contains cur then
+      continue
+    visited := visited.insert cur
+    if let some ci := env.find? cur then
+      for c in ci.type.getUsedConstants do
+        if !visited.contains c then
+          stack := stack.push c
+      let valOpt : Option Expr := match ci with
+        | .defnInfo di => some di.value
+        | .thmInfo ti => some ti.value
+        | .opaqueInfo oi => some oi.value
+        | _ => none
+      if let some val := valOpt then
+        for c in val.getUsedConstants do
+          if !visited.contains c then
+            stack := stack.push c
+  return false
+
+/-- True when `d` is a tiny finite domain safe for bounded kernel `decide` enumeration. -/
+private def isTinyDecideDomain (d : Expr) : Bool :=
+  match d.consumeMData with
+  | .const n _ => n == ``Bool || n == ``Unit || n == ``PUnit || n == ``Empty || n == ``PEmpty
+  | .app (.const n _) arg =>
+    if n == ``Fin then
+      match arg.consumeMData with
+      | .lit (.natVal k) => k <= 16
+      | .app (.app (.app (.const ``OfNat.ofNat _) (.const ``Nat _)) (.lit (.natVal k))) _ => k <= 16
+      | _ => false
+    else false
+  | _ => false
+
+/-- Guard `mkDecideProof` across the entire expression tree (including nested `And`/`Or`/`Not`,
+    `Exists`, and non-recursive `def` wrappers up to depth 4): requires zero free variables,
+    no `UInt*`/`Char`/`BitVec`, and at most 2 total quantifiers (`∀` or `∃`), each strictly
+    over a tiny finite domain (`Bool`, `Unit`, `PUnit`, `Empty`, `PEmpty`, or `Fin n` with `n <= 16`).
+    Fails closed (`false`) if a `Prop`-returning `def` exceeds the unfolding depth or is recursive. -/
+private def isBigFiniteConst (c : Name) : Bool :=
+  c == ``UInt8 || c == ``UInt16 || c == ``UInt32 || c == ``UInt64 ||
+  c == ``USize || c == ``Char || c == ``BitVec
+
+private partial def canRunSafeDecide (env : Environment) (e : Expr) : Bool :=
+  if e.hasFVar then false
+  else
+    let rec go (e : Expr) (qRem : Nat) (unfoldDepth : Nat) (vis : Std.HashSet Name)
+        : Option Nat :=
+      let e := e.consumeMData
+      -- Reject `@Exists α p` unless `α` is a tiny finite domain and quantifier budget permits
+      if e.isAppOfArity ``Exists 2 then
+        let α := e.appFn!.appArg!
+        let p := e.appArg!
+        if qRem == 0 || !isTinyDecideDomain α then none
+        else
+          match p.consumeMData with
+          | .lam _ _ body _ => go body (qRem - 1) unfoldDepth vis
+          | _ => go p (qRem - 1) unfoldDepth vis
+      else
+        match e with
+        | .fvar _ => none
+        | .forallE _ d b _ =>
+          if qRem == 0 || !isTinyDecideDomain d then none
+          else go b (qRem - 1) unfoldDepth vis
+        | .lam _ d b _ =>
+          match go d qRem unfoldDepth vis with
+          | some q1 => go b q1 unfoldDepth vis
+          | none => none
+        | .letE _ t v b _ =>
+          match go t qRem unfoldDepth vis with
+          | some q1 =>
+            match go v q1 unfoldDepth vis with
+            | some q2 => go b q2 unfoldDepth vis
+            | none => none
+          | none => none
+        | .proj _ _ b => go b qRem unfoldDepth vis
+        | .app f a =>
+          -- Reject `Fin n` anywhere if `n` is not a tiny literal <= 16
+          if f.consumeMData.isConstOf ``Fin && !isTinyDecideDomain e then none
+          else
+            match go f qRem unfoldDepth vis with
+            | some q1 => go a q1 unfoldDepth vis
+            | none => none
+        | .const c _ =>
+          if isBigFiniteConst c then none
+          else
+            match env.find? c with
+            | some (.defnInfo di) =>
+              -- Unfold user/target `Prop`-returning defs (excluding core logical connectives)
+              let isCoreConn :=
+                c == ``Not || c == ``Iff || c == ``Ne || c == ``LE.le || c == ``LT.lt ||
+                c == ``GE.ge || c == ``GT.gt || c == ``Nat.lt || c == ``Nat.le ||
+                c == ``Int.lt || c == ``Int.le || c == ``BEq.beq || c == ``Decidable.decide
+              let returnsP : Bool :=
+                let rec rp : Expr → Bool
+                  | .forallE _ _ b _ => rp b
+                  | .mdata _ b => rp b
+                  | .sort .zero => true
+                  | _ => false
+                rp di.type
+              if returnsP && !isCoreConn then
+                if unfoldDepth == 0 || vis.contains c then none
+                else go di.value qRem (unfoldDepth - 1) (vis.insert c)
+              else some qRem
+            | _ => some qRem
+        | _ => some qRem
+    (go e 2 4 {}).isSome
+
+/-- Verify a candidate shortcut proof against the actual Lean 4 kernel (`Lean.addDecl` in an
+    isolated state) and accept it only when:
+      1. `prf` is closed (zero Expr/Level mvars, zero fvars) and does not transitively depend on `thmName`;
+      2. Lean's kernel accepts `prf : origTy` under `levelParams`;
+      3. `prf` introduces ZERO axioms outside `origAxSet`;
+      4. `prf` either strictly drops >= 1 axiom OR compresses DAG nodes by >= 4x (with `origDag >= 40`). -/
+private def verifyShortcutCandidate (thmName : Name) (levelParams : List Name) (origTy : Expr)
+    (origDag : Nat) (origAxSet : Std.HashSet String) (tacticName : String) (prf : Expr)
+    : MetaM (Option ShortcutCheckResult) := do
+  let prf ← instantiateMVars prf
+  if prf.hasExprMVar || prf.hasLevelMVar || prf.hasFVar then
+    return none
+  let env ← getEnv
+  if usesConstTransitively env thmName prf.getUsedConstants then
+    return none
+  let saved ← saveState
+  let axOpt : Option (Array Name) ← try
+    let tmpName := Name.str (.str .anonymous "_lean_cut_shortcut") tacticName
+    Lean.addDecl (.thmDecl {
+      name := tmpName
+      levelParams := levelParams
+      type := origTy
+      value := prf
+    })
+    let axArr ← Lean.collectAxioms tmpName
+    restoreState saved
+    pure (some axArr)
+  catch _ =>
+    restoreState saved
+    pure none
+  let some axArr := axOpt | return none
+  let mut newAxSet : Std.HashSet String := {}
+  for a in axArr do
+    let s := a.toString
+    if !origAxSet.contains s then
+      return none
+    newAxSet := newAxSet.insert s
+  let dropped := (origAxSet.toList.toArray.filter fun a => !newAxSet.contains a).qsort (· < ·)
+  let sDag := measureExprDag prf
+  if !dropped.isEmpty || (origDag >= 40 && sDag * 4 <= origDag) then
+    return some { tactic := tacticName, shortcutDag := sDag, droppedAxioms := dropped }
+  return none
+
+private def tryShortcutTactic (thmName : Name) (levelParams : List Name) (origTy : Expr)
+    (origDag : Nat) (origAxSet : Std.HashSet String) (tacticName : String)
+    (solve : MVarId → MetaM Bool) : MetaM (Option ShortcutCheckResult) := do
+  let saved ← saveState
+  let prfOpt : Option Expr ← try
+    withLCtx {} {} do
+      let mvar ← mkFreshExprSyntheticOpaqueMVar origTy
+      if ← solve mvar.mvarId! then
+        let prf ← instantiateMVars mvar
+        pure (some prf)
+      else
+        pure none
+  catch _ => pure none
+  restoreState saved
+  match prfOpt with
+  | some prf => verifyShortcutCandidate thmName levelParams origTy origDag origAxSet tacticName prf
+  | none => return none
+
+/-- Probe whether the exact theorem type `origTy` has a kernel-verified direct shortcut proof
+    (`rfl`, `assumption`, `decide`, or `omega`) that strictly drops axioms or compresses DAG >= 4x. -/
+def checkShortcutProof (thmName : Name) (levelParams : List Name) (origTy : Expr)
+    (origDag : Nat) (origAxSet : Std.HashSet String) : MetaM (Option ShortcutCheckResult) := do
+  -- 1. `rfl`
+  if let some res ← tryShortcutTactic thmName levelParams origTy origDag origAxSet "rfl" (fun m => do
+    let (_, g) ← m.intros
+    g.refl
+    return true) then
+    return some res
+  -- 2. `assumption`
+  if let some res ← tryShortcutTactic thmName levelParams origTy origDag origAxSet "assumption" (fun m => do
+    let (_, g) ← m.intros
+    g.assumption
+    return true) then
+    return some res
+  -- 3. `decide` (closed propositions over tiny finite domains only)
+  if canRunSafeDecide (← getEnv) origTy then
+    if let some res ← tryShortcutTactic thmName levelParams origTy origDag origAxSet "decide" (fun m => do
+      let prf ← mkDecideProof origTy
+      m.assign prf
+      return true) then
+      return some res
+  -- 4. `omega` (only when arithmetic signal is present and proof is bloated or uses classical/quot axioms)
+  let worthOmega := origDag >= 40 || origAxSet.contains "Classical.choice" ||
+    origAxSet.contains "Quot.sound" || origAxSet.contains "propext"
+  if worthOmega && hasArithSignal origTy then
+    if let some res ← tryShortcutTactic thmName levelParams origTy origDag origAxSet "omega" (fun m => do
+      let (_, g) ← m.intros
+      g.withContext do
+        let ty ← instantiateMVars (← g.getType)
+        let runOmegaOn (gFalse : MVarId) : MetaM Bool := do
+          gFalse.withContext do
+            let lctx ← getLCtx
+            let mut facts : List Expr := []
+            for decl in lctx do
+              if !decl.isImplementationDetail && (← isProp decl.type) then
+                facts := decl.toExpr :: facts
+            Elab.Tactic.Omega.omega facts gFalse
+            return true
+        if ty.consumeMData == .const ``False [] then
+          runOmegaOn g
+        else if ty.consumeMData.isAppOfArity ``Not 1 then
+          let (_, g2) ← g.intro1
+          runOmegaOn g2
+        else
+          let byContraGoal? : Option MVarId ← do
+            -- Prefer constructive `Decidable.byContradiction` so `omega` introduces ZERO axioms
+            -- on decidable arithmetic goals (allowing it to both compress constructive proofs
+            -- and drop `Classical.choice` from classical proofs).
+            let constructive? : Option MVarId ← try
+              let decInst ← synthInstance (mkApp (.const ``Decidable []) ty)
+              let notTy := mkApp (.const ``Not []) ty
+              let subTy := mkForall `h .default notTy (.const ``False [])
+              let subMVar ← mkFreshExprSyntheticOpaqueMVar subTy
+              let prf := mkApp3 (.const ``Decidable.byContradiction []) ty decInst subMVar
+              g.assign prf
+              pure (some subMVar.mvarId!)
+            catch _ => pure none
+            match constructive? with
+            | some g1 => pure (some g1)
+            | none => g.byContra?
+          match byContraGoal? with
+          | none => return true
+          | some g1 =>
+            let (_, g2) ← g1.intro1
+            runOmegaOn g2) then
+      return some res
+  return none
+
+/-- Run `checkShortcutProof` in an isolated `CoreM` call with a strict 200k heartbeat cap. -/
+def checkShortcutProofIO (env : Environment) (thmName : Name) (levelParams : List Name)
+    (origTy : Expr) (origDag : Nat) (origAxioms : Array String)
+    : IO (Option ShortcutCheckResult) := do
+  let origAxSet := origAxioms.foldl (·.insert ·) {}
+  let initHb ← IO.getNumHeartbeats
+  let ctx : Core.Context := {
+    fileName := "<shortcut>"
+    fileMap := default
+    maxHeartbeats := 200 * 1000
+    initHeartbeats := initHb
+  }
+  let st : Core.State := { env := env }
+  match ← ((checkShortcutProof thmName levelParams origTy origDag origAxSet).run'.run ctx st).toIO' with
+  | .ok (res, _) => pure res
+  | .error _ => pure none
+
 end LeanCut.Semantic

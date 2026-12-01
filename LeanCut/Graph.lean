@@ -184,6 +184,11 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
         selfIdHits := selfIdHits.push r.name
 
   -- Level 2a: Whole-graph transitive Prop binder liveness fixpoint (O(V + E))
+  -- Theorems that already depend on `sorryAx` are caught at Level 1 (`sorryHits`);
+  -- treat their slots as live/escaped in Level 2 so unfinished `sorry` bodies do not
+  -- flood binder/struct-field audits or taint callers forwarding into them.
+  let sorrySet : Std.HashSet String := sorryHits.foldl (·.insert ·) {}
+
   let mut binderSlots : Std.HashMap (String × Nat) BinderAudit := {}
   for r in thms do
     for idx in [:r.binders.size] do
@@ -193,7 +198,7 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
   let mut revPropFwd : Std.HashMap (String × Nat) (Array (String × Nat)) := {}
 
   for ((tname, idx), b) in binderSlots.toList do
-    if b.usedInType || b.directUseInProof then
+    if sorrySet.contains tname || b.usedInType || b.directUseInProof then
       liveSlots := liveSlots.insert (tname, idx)
     else if b.usedInProof then
       if b.forwardedTo.isEmpty then
@@ -227,6 +232,7 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
   let mut falseElimUnused : Array UnusedPropHit := #[]
 
   for r in thms do
+    if sorrySet.contains r.name then continue
     let mut expUp : Array String := #[]
     let mut impUp : Array String := #[]
     let mut transExp : Array TransitiveBinderEntry := #[]
@@ -290,7 +296,7 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
   for (key, sa) in structSlots.toList do
     let usedSet := sa.usedFieldsInProof.foldl (·.insert ·) {}
     effUsed := effUsed.insert key usedSet
-    let mut esc := sa.escapedWholeInProof
+    let mut esc := sorrySet.contains key.1 || sa.escapedWholeInProof
     let mut validTgts : Array (String × Nat) := #[]
     for tag in sa.forwardedTo do
       match parseSlotTag tag with
@@ -323,6 +329,7 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
 
   let mut structFieldHits : Array UnusedStructHit := #[]
   for r in thms do
+    if sorrySet.contains r.name then continue
     for sa in r.structAudits do
       let key := (r.name, sa.binderIndex)
       let esc := effEsc.getD key sa.escapedWholeInProof
@@ -477,6 +484,22 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
         else a.theoremName < b.theoremName)
   let topBottlenecks := topBottlenecksAll.extract 0 (min 10 topBottlenecksAll.size)
 
+  let mut shortcutProofHits : Array ShortcutProofHit := #[]
+  for r in thms do
+    if let some tac := r.shortcutTactic then
+      shortcutProofHits := shortcutProofHits.push {
+        theoremName := r.name
+        module := r.module
+        tactic := tac
+        origDag := r.dagNodes
+        shortcutDag := r.shortcutDag
+        droppedAxioms := r.shortcutDroppedAxioms
+      }
+  let shortcutProofHitsSorted := shortcutProofHits.qsort fun a b =>
+    if a.droppedAxioms.size != b.droppedAxioms.size then a.droppedAxioms.size > b.droppedAxioms.size
+    else if a.origDag != b.origDag then a.origDag > b.origDag
+    else a.theoremName < b.theoremName
+
   -- Gate verdict
   let mut failReasons : Array String := #[]
   let mut warnReasons : Array String := #[]
@@ -511,6 +534,8 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
     warnReasons := warnReasons.push s!"{selfIdHits.size} theorem(s) with syntactic self-identity goal (e = e / e ↔ e / True)"
   if !structFieldHits.isEmpty then
     warnReasons := warnReasons.push s!"{structFieldHits.size} struct binder(s) with unused fields in proof"
+  if !shortcutProofHitsSorted.isEmpty then
+    warnReasons := warnReasons.push s!"{shortcutProofHitsSorted.size} theorem(s) with direct shorter/axiom-lighter proof (SHORTCUT-PROOF)"
   if !bvDecideHits.isEmpty && opts.allowBvDecide then
     warnReasons := warnReasons.push s!"{bvDecideHits.size} bv_decide use(s) (allowed by policy)"
   if !nativeDecideHits.isEmpty && opts.allowNativeDecide then
@@ -592,6 +617,7 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
     transitiveUnusedImplicitProp := transUnusedImpProp
     unusedInstanceProp := unusedInstProp
     structFieldHits := structFieldHitsSorted
+    shortcutProofHits := shortcutProofHitsSorted
     totalDag := totalDag
     totalTree := totalTree
     globalRatioTenths := globalRatioTenths
