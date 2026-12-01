@@ -513,6 +513,9 @@ def analyzeSeam (extracted : Kernel.ExtractedKernel) (audit : AuditResult)
     parametricSpecs := parametricSpecs
     claimStatuses := claimStatuses
     refusalStatuses := refusalStatuses
+    strictBoundary := strictBoundary
+    allowedPremises := (allowedPremises.toList.eraseDups.toArray).qsort (· < ·)
+    allowedEscapes := (allowedEscapes.toList.eraseDups.toArray).qsort (· < ·)
   }
 
 end LeanCut.Seam

@@ -4,7 +4,7 @@ open Lean
 
 namespace LeanCut
 
-def version : String := "1.0.1"
+def version : String := "1.1.0"
 
 def hasSubstr (s sub : String) : Bool :=
   (s.splitOn sub).length > 1
@@ -329,6 +329,9 @@ structure SeamReport where
   parametricSpecs : Array SeamParametricItem
   claimStatuses : Array SeamClaimStatus
   refusalStatuses : Array SeamRefusalStatus := #[]
+  strictBoundary : Bool := false
+  allowedPremises : Array String := #[]
+  allowedEscapes : Array String := #[]
   deriving ToJson, FromJson, Inhabited
 
 structure AxiomCount where
@@ -337,7 +340,7 @@ structure AxiomCount where
   deriving ToJson, FromJson, Inhabited
 
 structure AuditResult where
-  schema : String := "lean-cut-certificate/v4"
+  schema : String := "lean-cut-certificate/v5"
   label : String
   verdict : String
   certificateSha256 : String

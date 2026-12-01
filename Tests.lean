@@ -606,6 +606,178 @@ end ElabBadRef
   finally
     rmTree tmp
 
+/-- Test v1.1 upgrades:
+    - 256-bit (64-hex) DAG fingerprints & full-report certificateSha256 sensitivity to seam/defs
+    - Diff manifest hardening: SEAM-SECTION-REMOVED, STRICT-BOUNDARY-WEAKENED, NEW-ALLOWED-ESCAPE,
+      NEW-ALLOWED-PREMISE, REFUSAL-FAILED vs REFUSAL-BYPASSED
+    - Implicit `{h : P}` vacuous premises, `{h : P}` and `Subtype` actingPremises,
+      and eta-contracted proof redundancy detection -/
+private def testV11Upgrades (bin : System.FilePath) : IO Unit := do
+  let tmp ← mkTempDir "leancut_v11"
+  try
+    let src := "
+namespace V11Demo
+def coreStep (x : Nat) : Nat := x + 1
+def zeroStub (_x : Nat) : Nat := 0
+def helper (x : Nat) : Nat := x + 2
+def main (x : Nat) : Nat := coreStep (helper x)
+
+-- Implicit vacuous Prop premise `{h : n > 10 ∧ n < 5}` must be caught by SEMANTIC-VACUOUS!
+theorem imp_vacuous (n : Nat) {h : n > 10 ∧ n < 5} : coreStep n = 999 := by
+  omega
+
+-- Eta-contracted proof with redundant explicit Prop hypotheses (`h1` implies `h2`):
+private theorem eta_helper (n : Nat) (h1 : n > 10) (_h2 : n > 5) : n > 0 := by omega
+theorem eta_redundant : ∀ (n : Nat), n > 10 → n > 5 → n > 0 := eta_helper
+
+-- Implicit `{h : x > 0}` precondition must surface in actingPremises (conditional)!
+theorem imp_cond (x : Nat) {h : x > 0} : coreStep x > 1 := by
+  simp [coreStep]; omega
+
+-- Subtype domain precondition `(x : {n : Nat // n > 0})` must surface in actingPremises!
+theorem subtype_cond (x : {n : Nat // n > 0}) : helper x.val > 2 := by
+  have hx := x.property
+  simp [helper]; omega
+
+-- Subtype hidden behind an `abbrev` alias must STILL be normalized and surfaced in actingPremises!
+abbrev Positive := {n : Nat // n > 0}
+theorem alias_subtype_cond (x : Positive) : helper x.val > 2 := by
+  have hx := x.property
+  simp [helper]; omega
+end V11Demo
+"
+    let dProj := tmp / "proj"
+    IO.FS.createDirAll dProj
+    IO.FS.writeFile (dProj / "V11Demo.lean") src
+    compileLeanFile dProj "V11Demo"
+
+    -- 1. Audit without seam vs with seam: verify 64-hex fingerprints & full-report SHA-256 sensitivity
+    let cAudit := tmp / "audit.json"
+    let cSeamStrict := tmp / "seam_strict.json"
+    let cSeamWeak := tmp / "seam_weak.json"
+
+    let rA ← runCmd bin.toString #["audit", "--no-lake", "--project", dProj.toString, "--cert", cAudit.toString, "V11Demo"]
+    check (rA.exitCode == 0) s!"v11 audit failed: {rA.stderr}"
+
+    let rS1 ← runCmd bin.toString #[
+      "seam", "--no-lake", "--project", dProj.toString,
+      "--entry", "V11Demo.main",
+      "--claim", "V11Demo.imp_cond",
+      "--claim", "V11Demo.subtype_cond",
+      "--claim", "V11Demo.alias_subtype_cond",
+      "--refusal", "V11Demo.coreStep := V11Demo.zeroStub",
+      "--strict-boundary",
+      "--cert", cSeamStrict.toString, "V11Demo"
+    ]
+    check (rS1.exitCode == 0) s!"v11 strict seam failed: {rS1.stderr}"
+
+    -- Weakened seam: strict_boundary dropped, new allowed premise & escape, missing refusal target!
+    let rS2 ← runCmd bin.toString #[
+      "seam", "--no-lake", "--project", dProj.toString,
+      "--entry", "V11Demo.main",
+      "--claim", "V11Demo.imp_cond",
+      "--claim", "V11Demo.subtype_cond",
+      "--refusal", "V11Demo.coreStep := V11Demo.zeroStub",
+      "--refusal", "V11Demo.coreStep := V11Demo.noSuchStub",
+      "--allow-premise", "V11Demo.helper",
+      "--allow-escape", "V11Demo.helper",
+      "--cert", cSeamWeak.toString, "V11Demo"
+    ]
+    check (rS2.exitCode == 0) s!"v11 weak seam failed: {rS2.stderr}"
+
+    let parseCert (p : System.FilePath) : IO AuditResult := do
+      let txt ← IO.FS.readFile p
+      match Json.parse txt >>= fromJson? with
+      | .ok v => pure v
+      | .error e => throw <| IO.userError s!"parse cert {p} failed: {e}"
+
+    let jA ← parseCert cAudit
+    let jS1 ← parseCert cSeamStrict
+
+    -- Verify 256-bit (64 hex chars) fingerprints everywhere
+    check (jA.certificateSha256.length == 64) s!"expected 64-char cert sha, got {jA.certificateSha256.length}"
+    check (jA.theoremFingerprints.all fun t => t.typeSha256.length == 64) "all theorem typeSha256 must be 64 hex chars"
+    check (jA.defFingerprints.all fun d => d.bodySha256.length == 64) "all def bodySha256 must be 64 hex chars"
+    -- Verify certificateSha256 covers the seam section!
+    check (jA.certificateSha256 != jS1.certificateSha256) "certificateSha256 must change when seam section is attached"
+
+    -- Verify implicit vacuous premise caught
+    check (jA.semanticVacuousHits.any fun x => x.theoremName == "V11Demo.imp_vacuous")
+      "implicit vacuous Prop hypothesis {h : n > 10 ∧ n < 5} must be caught"
+    -- Verify eta-contracted proof redundancy caught
+    check (jA.semanticRedundantHits.any fun x => x.theoremName == "V11Demo.eta_redundant")
+      "eta-contracted proof redundancy must be caught directly from ti.type"
+
+    -- Verify actingPremises surfaces both implicit `{h : x > 0}` and `Subtype`
+    let some s1 := jS1.seam | throw <| IO.userError "missing seam section"
+    let impClaim? := s1.claimStatuses.find? fun c => c.claim == "V11Demo.imp_cond"
+    match impClaim? with
+    | some c =>
+      check (!c.unconditional) "imp_cond must be marked conditional"
+      check (c.actingPremises.any fun p => hasSubstr p "{h:") s!"expected implicit h premise in {c.actingPremises}"
+    | none => throw <| IO.userError "missing imp_cond claim status"
+
+    let subClaim? := s1.claimStatuses.find? fun c => c.claim == "V11Demo.subtype_cond"
+    match subClaim? with
+    | some c =>
+      check (!c.unconditional) "subtype_cond must be marked conditional"
+      check (c.actingPremises.any fun p => hasSubstr p "Subtype") s!"expected Subtype in {c.actingPremises}"
+    | none => throw <| IO.userError "missing subtype_cond claim status"
+
+    let aliasClaim? := s1.claimStatuses.find? fun c => c.claim == "V11Demo.alias_subtype_cond"
+    match aliasClaim? with
+    | some c =>
+      check (!c.unconditional) "alias_subtype_cond (abbrev Positive) must be marked conditional"
+      check (c.actingPremises.any fun p => hasSubstr p "Subtype") s!"expected Subtype in {c.actingPremises}"
+    | none => throw <| IO.userError "missing alias_subtype_cond claim status"
+
+    -- Verify SCHEMA-MISMATCH when comparing v4 report against v5 report (no bogus STATEMENT-CHANGED)
+    let jV4 : AuditResult := { jA with schema := "lean-cut-certificate/v4" }
+    let repSchema := Diff.compareCertificates jV4 jA
+    check (repSchema.verdict == "FAIL") "v4 vs v5 diff must FAIL"
+    check (repSchema.regressions.any fun x => x.tag == "SCHEMA-MISMATCH") "SCHEMA-MISMATCH must be reported"
+    check (!(repSchema.regressions.any fun x => x.tag == "STATEMENT-CHANGED")) "SCHEMA-MISMATCH must not emit bogus STATEMENT-CHANGED"
+
+    -- Verify SCHEMA-MISMATCH even when schema matches (v5) and only a non-first fingerprint has 16-char length!
+    let mut mixedThms := jA.theoremFingerprints
+    if h : 1 < mixedThms.size then
+      let t1 := mixedThms[1]
+      mixedThms := mixedThms.set 1 { t1 with typeSha256 := takeStr t1.typeSha256 16 }
+    let jMixed : AuditResult := { jA with theoremFingerprints := mixedThms }
+    let repMixed := Diff.compareCertificates jMixed jA
+    check (repMixed.regressions.any fun x => x.tag == "SCHEMA-MISMATCH") "mixed 16-char fingerprint must report SCHEMA-MISMATCH"
+    check (!(repMixed.regressions.any fun x => x.tag == "STATEMENT-CHANGED")) "mixed fingerprint mismatch must not emit bogus STATEMENT-CHANGED"
+
+    -- Verify --allow-native-decide works in Diff.compareCertificates
+    let jWithNative : AuditResult := { jA with nativeDecideHits := #["V11Demo.imp_cond"] }
+    let repNatFail := Diff.compareCertificates jA jWithNative (allowNativeDecide := false)
+    check (repNatFail.regressions.any fun x => x.tag == "NEW-NATIVE-DECIDE") "NEW-NATIVE-DECIDE must fail by default"
+    let repNatAllow := Diff.compareCertificates jA jWithNative (allowNativeDecide := true)
+    check (!(repNatAllow.regressions.any fun x => x.tag == "NEW-NATIVE-DECIDE")) "--allow-native-decide must suppress NEW-NATIVE-DECIDE"
+
+    -- Diff strict seam vs audit-only: MUST catch SEAM-SECTION-REMOVED!
+    let dDrop := tmp / "diff_drop_seam.json"
+    let rD1 ← runCmd bin.toString #["diff", "--strict", "--json", dDrop.toString, cSeamStrict.toString, cAudit.toString]
+    check (rD1.exitCode == 1) "dropping seam section must fail strict diff"
+    let repDrop : DiffReport ← match Json.parse (← IO.FS.readFile dDrop) >>= fromJson? with
+      | .ok v => pure v | .error e => throw <| IO.userError e
+    check (repDrop.regressions.any fun x => x.tag == "SEAM-SECTION-REMOVED") "SEAM-SECTION-REMOVED must be reported"
+
+    -- Diff strict seam vs weakened seam: MUST catch STRICT-BOUNDARY-WEAKENED, NEW-ALLOWED-ESCAPE, NEW-ALLOWED-PREMISE, REFUSAL-FAILED
+    let dWeak := tmp / "diff_weak_seam.json"
+    let rD2 ← runCmd bin.toString #["diff", "--strict", "--json", dWeak.toString, cSeamStrict.toString, cSeamWeak.toString]
+    check (rD2.exitCode == 1) "weakening seam manifest must fail strict diff"
+    let repWeak : DiffReport ← match Json.parse (← IO.FS.readFile dWeak) >>= fromJson? with
+      | .ok v => pure v | .error e => throw <| IO.userError e
+    check (repWeak.regressions.any fun x => x.tag == "STRICT-BOUNDARY-WEAKENED") "STRICT-BOUNDARY-WEAKENED must be reported"
+    check (repWeak.regressions.any fun x => x.tag == "NEW-ALLOWED-ESCAPE") "NEW-ALLOWED-ESCAPE must be reported"
+    check (repWeak.warnings.any fun x => x.tag == "NEW-ALLOWED-PREMISE") "NEW-ALLOWED-PREMISE must be reported"
+    check (repWeak.regressions.any fun x => x.tag == "REFUSAL-FAILED") "missing stub refusal must report REFUSAL-FAILED (not REFUSAL-BYPASSED)"
+
+    IO.println "[PASS] testV11Upgrades"
+  finally
+    rmTree tmp
+
 def main : IO UInt32 := do
   let bin ← locateLeanCutBin
   IO.println s!"Running lean-cut v{LeanCut.version} native test suite using {bin}..."
@@ -616,5 +788,6 @@ def main : IO UInt32 := do
   testDiff bin
   testWeaken bin
   testInLeanSeamElab
-  IO.println "\nAll 7 native lean-cut test suites PASSED."
+  testV11Upgrades bin
+  IO.println "\nAll 8 native lean-cut test suites PASSED."
   return 0

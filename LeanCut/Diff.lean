@@ -18,7 +18,33 @@ private def setInterSorted (a b : Std.HashSet String) : Array String :=
 
 def compareCertificates (base head : AuditResult)
     (allowTypeChange : Bool := false) (allowRemoved : Bool := false)
-    (allowBvDecide : Bool := false) (blowupFactor : Nat := 5) : DiffReport := Id.run do
+    (allowBvDecide : Bool := false) (allowNativeDecide : Bool := false)
+    (blowupFactor : Nat := 5) : DiffReport := Id.run do
+  let allFpLens : Array Nat :=
+    (base.theoremFingerprints.map (·.typeSha256.length)) ++
+    (base.defFingerprints.map (·.bodySha256.length)) ++
+    (head.theoremFingerprints.map (·.typeSha256.length)) ++
+    (head.defFingerprints.map (·.bodySha256.length))
+  let fpLenMismatch := match allFpLens[0]? with
+    | some expected => allFpLens.any (· != expected)
+    | none => false
+  if base.schema != head.schema || fpLenMismatch then
+    return {
+      verdict := "FAIL"
+      baseLabel := base.label
+      headLabel := head.label
+      baseSha256 := base.certificateSha256
+      headSha256 := head.certificateSha256
+      addedTheorems := #[]
+      removedTheorems := #[]
+      regressions := #[{
+        tag := "SCHEMA-MISMATCH"
+        detail := s!"incompatible report schemas or fingerprint formats (base={base.schema}, head={head.schema}); regenerate base report with the same lean-cut version"
+      }]
+      warnings := #[]
+      improvements := #[]
+    }
+
   let mut regressions : Array DiffItem := #[]
   let mut warnings : Array DiffItem := #[]
   let mut improvements : Array DiffItem := #[]
@@ -26,7 +52,6 @@ def compareCertificates (base head : AuditResult)
   let mut failSets : Array (String × Std.HashSet String × Std.HashSet String) := #[
     ("NEW-SORRY", toSet base.sorryHits, toSet head.sorryHits),
     ("NEW-CUSTOM-AXIOM", toSet (base.customAxiomHits.map (·.theoremName)), toSet (head.customAxiomHits.map (·.theoremName))),
-    ("NEW-NATIVE-DECIDE", toSet base.nativeDecideHits, toSet head.nativeDecideHits),
     ("NEW-TRUST-LEAK", toSet (base.trustLeakHits.map (·.theoremName)), toSet (head.trustLeakHits.map (·.theoremName))),
     ("NEW-DEGEN-SPEC", toSet (base.degenSpecHits.map (·.theoremName)), toSet (head.degenSpecHits.map (·.theoremName))),
     ("NEW-SEMANTIC-VACUOUS", toSet (base.semanticVacuousHits.map (·.theoremName)), toSet (head.semanticVacuousHits.map (·.theoremName))),
@@ -35,6 +60,8 @@ def compareCertificates (base head : AuditResult)
     ("NEW-UNUSED-PROP", toSet (base.unusedExplicitProp.map (·.theoremName)), toSet (head.unusedExplicitProp.map (·.theoremName))),
     ("NEW-TRANSITIVE-UNUSED-PROP", toSet (base.transitiveUnusedExplicitProp.map (·.theoremName)), toSet (head.transitiveUnusedExplicitProp.map (·.theoremName)))
   ]
+  if !allowNativeDecide then
+    failSets := failSets.push ("NEW-NATIVE-DECIDE", toSet base.nativeDecideHits, toSet head.nativeDecideHits)
   if !allowBvDecide then
     failSets := failSets.push ("NEW-BV-DECIDE", toSet base.bvDecideHits, toSet head.bvDecideHits)
 
@@ -120,15 +147,38 @@ def compareCertificates (base head : AuditResult)
     for rs in hb.refusalStatuses do
       if rs.status == "INCONCLUSIVE" then
         warnings := warnings.push { tag := "REFUSAL-INCONCLUSIVE", detail := s!"{displayName rs.targetDef} := {displayName rs.badDef} ({rs.detail})" }
+      else if rs.status == "BYPASSED" then
+        regressions := regressions.push { tag := "REFUSAL-BYPASSED", detail := s!"{displayName rs.targetDef} := {displayName rs.badDef} ({rs.detail})" }
       else if rs.status != "REFUTED" then
-        regressions := regressions.push { tag := "REFUSAL-BYPASSED", detail := s!"{displayName rs.targetDef} := {displayName rs.badDef} ({rs.status}: {rs.detail})" }
+        regressions := regressions.push { tag := "REFUSAL-FAILED", detail := s!"{displayName rs.targetDef} := {displayName rs.badDef} ({rs.status}: {rs.detail})" }
+
+    if bb.strictBoundary && !hb.strictBoundary then
+      regressions := regressions.push {
+        tag := "STRICT-BOUNDARY-WEAKENED"
+        detail := "strict_boundary changed from true to false"
+      }
+
+    let bAllowEsc := toSet bb.allowedEscapes
+    let hAllowEsc := toSet hb.allowedEscapes
+    for e in setDiffSorted hAllowEsc bAllowEsc do
+      regressions := regressions.push { tag := "NEW-ALLOWED-ESCAPE", detail := displayName e }
+
+    let bAllowPrem := toSet bb.allowedPremises
+    let hAllowPrem := toSet hb.allowedPremises
+    for p in setDiffSorted hAllowPrem bAllowPrem do
+      warnings := warnings.push { tag := "NEW-ALLOWED-PREMISE", detail := displayName p }
 
     if hb.coverageTenths + 1 < bb.coverageTenths then
       warnings := warnings.push {
         tag := "BOUNDARY-COVERAGE-DROP"
         detail := s!"{fmtTenths bb.coverageTenths}% -> {fmtTenths hb.coverageTenths}%"
       }
-  | _, _ => pure ()
+  | some _, none =>
+    regressions := regressions.push {
+      tag := "SEAM-SECTION-REMOVED"
+      detail := "base report included a seam section, but head omitted it"
+    }
+  | none, _ => pure ()
 
   -- Statement tampering, transitive spec-def drift (incl. def -> opaque), removed theorems, blowup regressions
   let bThms : Std.HashMap String TheoremFingerprint :=

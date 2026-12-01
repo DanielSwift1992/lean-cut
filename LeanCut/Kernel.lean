@@ -34,35 +34,35 @@ def hashExprDAG (e : Expr) (levelParams : List Name := []) : String := Id.run do
     | none =>
       let (h, memo1) := match e with
         | .mdata _ b => go b memo
-        | .bvar i => (Hash.sha256Short s!"B:{i}", memo)
-        | .fvar id => (Hash.sha256Short s!"FV:{id.name}", memo)
-        | .mvar id => (Hash.sha256Short s!"MV:{id.name}", memo)
-        | .sort u => (Hash.sha256Short s!"S:{canonicalLevelStr lvlMap u}", memo)
+        | .bvar i => (Hash.sha256 s!"B:{i}", memo)
+        | .fvar id => (Hash.sha256 s!"FV:{id.name}", memo)
+        | .mvar id => (Hash.sha256 s!"MV:{id.name}", memo)
+        | .sort u => (Hash.sha256 s!"S:{canonicalLevelStr lvlMap u}", memo)
         | .const n us =>
           let uStr := String.intercalate "," (us.map (canonicalLevelStr lvlMap))
-          (Hash.sha256Short s!"C:{n}:[{uStr}]", memo)
+          (Hash.sha256 s!"C:{n}:[{uStr}]", memo)
         | .app f a =>
           let (hf, m1) := go f memo
           let (ha, m2) := go a m1
-          (Hash.sha256Short s!"A:{hf}:{ha}", m2)
+          (Hash.sha256 s!"A:{hf}:{ha}", m2)
         | .lam _ t b bi =>
           let (ht, m1) := go t memo
           let (hb, m2) := go b m1
-          (Hash.sha256Short s!"L:{reprStr bi}:{ht}:{hb}", m2)
+          (Hash.sha256 s!"L:{reprStr bi}:{ht}:{hb}", m2)
         | .forallE _ t b bi =>
           let (ht, m1) := go t memo
           let (hb, m2) := go b m1
-          (Hash.sha256Short s!"F:{reprStr bi}:{ht}:{hb}", m2)
+          (Hash.sha256 s!"F:{reprStr bi}:{ht}:{hb}", m2)
         | .letE _ t v b _ =>
           let (ht, m1) := go t memo
           let (hv, m2) := go v m1
           let (hb, m3) := go b m2
-          (Hash.sha256Short s!"Z:{ht}:{hv}:{hb}", m3)
-        | .lit (.natVal n) => (Hash.sha256Short s!"N:{n}", memo)
-        | .lit (.strVal s) => (Hash.sha256Short s!"T:{reprStr s}", memo)
+          (Hash.sha256 s!"Z:{ht}:{hv}:{hb}", m3)
+        | .lit (.natVal n) => (Hash.sha256 s!"N:{n}", memo)
+        | .lit (.strVal s) => (Hash.sha256 s!"T:{reprStr s}", memo)
         | .proj s i b =>
           let (hb, m1) := go b memo
-          (Hash.sha256Short s!"P:{s}:{i}:{hb}", m1)
+          (Hash.sha256 s!"P:{s}:{i}:{hb}", m1)
       (h, memo1.insert e h)
   return (go e {}).1
 
@@ -73,21 +73,51 @@ def returnsProp : Expr → Bool
   | .sort .zero => true
   | _ => false
 
-/-- Extract all leading explicit `Prop` hypotheses directly from a theorem's type `ty`
-    (independent of whether the proof term is eta-contracted). -/
+/-- Extract all leading logical preconditions directly from a theorem's type `ty`
+    (independent of whether the proof term is eta-contracted):
+    - explicit `Prop` hypotheses `(h : P)` -> `h:Head`
+    - non-typeclass implicit `Prop` hypotheses `{h : P}` -> `{h:Head}`
+    - `Subtype` domain constraints `(x : {v // P v})` -> `x:Subtype(Head)` -/
 partial def extractTypeExplicitPropPremises (ty : Expr) : MetaM (Array String) := do
   let rec loop (e : Expr) (acc : Array String) : MetaM (Array String) := do
     match e.consumeMData with
     | .forallE n d b bi =>
       let propFlag ← try isProp d catch _ => pure false
-      let acc' :=
-        if propFlag && bi == .default then
+      let acc' ← do
+        if propFlag then
           let head := match d.getAppFn.consumeMData with
             | .const cn _ => cn.toString
             | _ => ""
-          let lbl := if head.isEmpty then n.toString else s!"{n}:{displayName head}"
-          acc.push lbl
-        else acc
+          if bi == .default then
+            let lbl := if head.isEmpty then n.toString else s!"{n}:{displayName head}"
+            pure (acc.push lbl)
+          else if bi == .implicit || bi == .strictImplicit then
+            let isCls := (← try isClass? d catch _ => pure none).isSome
+            if !isCls then
+              let lbl := if head.isEmpty then s!"\{{n}}" else s!"\{{n}:{displayName head}}"
+              pure (acc.push lbl)
+            else pure acc
+          else pure acc
+        else
+          let dNorm ← try whnf d catch _ => pure d
+          let d' := dNorm.consumeMData
+          let isSubtype := match d'.getAppFn.consumeMData with
+            | .const cn _ => cn == ``Subtype
+            | _ => false
+          if isSubtype then
+            let predHead :=
+              match d'.getAppArgs[1]? with
+              | some pred =>
+                let bodyExpr := match pred.consumeMData with
+                  | .lam _ _ pb _ => pb.consumeMData
+                  | other => other
+                match bodyExpr.getAppFn.consumeMData with
+                | .const cn _ => cn.toString
+                | _ => ""
+              | none => ""
+            let lbl := if predHead.isEmpty then s!"{n}:Subtype" else s!"{n}:Subtype({displayName predHead})"
+            pure (acc.push lbl)
+          else pure acc
       withLocalDecl n bi d fun fvar =>
         loop (b.instantiate1 fvar) acc'
     | _ => pure acc
@@ -583,7 +613,7 @@ partial def auditDef (name : Name) (modName : Name) (di : DefinitionVal) (env : 
   let isUns := match cinfo with | some ci => ci.isUnsafe | none => false
   let hasImpl := (Compiler.getImplementedBy? env name).isSome && !isCompilerCtorIdx env name
   let hasExt := isExtern env name
-  let bodyHash := Hash.sha256Short (hashExprDAG di.type di.levelParams ++ "::" ++ hashExprDAG di.value di.levelParams)
+  let bodyHash := Hash.sha256 (hashExprDAG di.type di.levelParams ++ "::" ++ hashExprDAG di.value di.levelParams)
   pure {
     name := name.toString
     module := modName.toString
@@ -960,7 +990,7 @@ def extractFromEnv (env : Environment) (targetPrefixes : Array Name)
         if !includeAux && isCompilerAuxStr name.toString then continue
         let hasImpl := (Compiler.getImplementedBy? env name).isSome && !isCompilerCtorIdx env name
         let hasExt := isExtern env name
-        let opqHash := Hash.sha256Short (hashExprDAG oi.type oi.levelParams ++ "::<opaque>")
+        let opqHash := Hash.sha256 (hashExprDAG oi.type oi.levelParams ++ "::<opaque>")
         opaques := opaques.push {
           name := name.toString
           module := modName.toString

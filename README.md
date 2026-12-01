@@ -7,7 +7,7 @@ Lean 4 auditor for proof dependencies, unused hypotheses, and selected specifica
 ## What it checks
 
 - **Trust and dependencies:** Axiom usage (`sorryAx`, custom axioms, `native_decide`, `bv_decide`, `Classical.choice`, `propext`, `Quot.sound`), dependency counts ("what stands if you drop X"), runtime escapes (`unsafe`, `@[implemented_by]`, `@[extern]`), and proof-term size/graph metrics.
-- **Binders and hypotheses:** Direct and transitive unused `Prop` hypotheses (including `Prop` typeclass binders, separated from `instance` declarations), unused structure fields, and bounded `Meta.check`-backed probes for vacuous premises, tautological goals, and redundant explicit `Prop` hypotheses.
+- **Binders and hypotheses:** Direct and transitive unused `Prop` hypotheses (including `Prop` typeclass binders, separated from `instance` declarations), unused structure fields, and bounded `Meta.check`-backed probes for vacuous premises, tautological goals, and redundant logical `Prop` hypotheses (both explicit `(h : P)` and non-typeclass implicit `{h : P}`).
 - **Execution seam and diffs:** Reachability from executable entrypoints to covering theorems, bounded parametricity probes (`T → ∀ f, T[d := f]`), explicit counterexample refusals (`TargetDef := BadStubDef`), and cross-commit JSON report diffs (`diff`) for statement/helper changes and regressions.
 
 Some findings (such as `opaque` definitions, tautologies, or constant predicates) can be intentional depending on the codebase; `lean-cut` surfaces them for review or policy gating.
@@ -31,7 +31,7 @@ To use `#lean_cut_seam` or `lake exe lean-cut` with your project's exact Lean to
 [[require]]
 name = "lean-cut"
 git = "https://github.com/DanielSwift1992/lean-cut"
-rev = "v1.0.1"
+rev = "v1.1.0"
 ```
 
 ## Quick start
@@ -85,14 +85,16 @@ If running directly from a clone of `lean-cut`, replace `lake exe lean-cut` with
 Ensure your target Lean project is built in a prior step, then run:
 
 ```yaml
-- uses: DanielSwift1992/lean-cut@v1.0.1
+- uses: DanielSwift1992/lean-cut@v1.1.0
   with:
     project: .
     modules: MyProject
     strict: "true"
+    # Optional: pass a saved base JSON report to run PR diff automatically
+    # base-cert: base-report.json
 ```
 
-If `lean-cut.toml` exists in `project` (or `manifest` / `entry` is set), the action runs `seam`; otherwise it runs `audit`. It builds `lean-cut` against the project's `lean-toolchain`, writes the JSON report and Markdown summary, and appends the Markdown summary to `GITHUB_STEP_SUMMARY` even when the step fails.
+If `lean-cut.toml` exists in `project` (or `manifest` / `entry` is set), the action runs `seam`; otherwise it runs `audit`. When `base-cert` is provided, it also runs `diff` against that base report. It builds `lean-cut` against the project's `lean-toolchain`, writes the JSON/Markdown outputs, and appends the Markdown summaries to `GITHUB_STEP_SUMMARY` even when the step fails.
 
 ## Guarantees and limits
 

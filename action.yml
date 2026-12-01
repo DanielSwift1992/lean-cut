@@ -36,6 +36,26 @@ inputs:
     description: "Output path for the Markdown summary"
     required: false
     default: "lean-cut-report.md"
+  base-cert:
+    description: "Optional path to a base JSON audit report to run PR regression diff against"
+    required: false
+    default: ""
+  diff-markdown:
+    description: "Output path for the Markdown diff summary when base-cert is set"
+    required: false
+    default: "lean-cut-diff.md"
+  diff-json:
+    description: "Output path for the JSON diff report when base-cert is set"
+    required: false
+    default: "lean-cut-diff.json"
+  allow-type-change:
+    description: "Downgrade statement/spec-def changes in diff from FAIL to WARN (true/false)"
+    required: false
+    default: "false"
+  allow-removed:
+    description: "Downgrade removed theorems in diff from FAIL to WARN (true/false)"
+    required: false
+    default: "false"
   strict:
     description: "Fail the CI step if verdict is FAIL (true/false)"
     required: false
@@ -59,6 +79,12 @@ outputs:
   markdown-path:
     description: "Path to the generated Markdown summary"
     value: ${{ steps.run.outputs.markdown-path }}
+  diff-markdown-path:
+    description: "Path to the generated Markdown diff summary (when base-cert is set)"
+    value: ${{ steps.run.outputs.diff-markdown-path }}
+  diff-json-path:
+    description: "Path to the generated JSON diff report (when base-cert is set)"
+    value: ${{ steps.run.outputs.diff-json-path }}
 runs:
   using: "composite"
   steps:
@@ -75,12 +101,38 @@ runs:
         INPUT_LABEL: ${{ inputs.label }}
         INPUT_CERT: ${{ inputs.cert }}
         INPUT_MARKDOWN: ${{ inputs.markdown }}
+        INPUT_BASE_CERT: ${{ inputs.base-cert }}
+        INPUT_DIFF_MARKDOWN: ${{ inputs.diff-markdown }}
+        INPUT_DIFF_JSON: ${{ inputs.diff-json }}
+        INPUT_ALLOW_TYPE_CHANGE: ${{ inputs.allow-type-change }}
+        INPUT_ALLOW_REMOVED: ${{ inputs.allow-removed }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_ALLOW_BV_DECIDE: ${{ inputs.allow-bv-decide }}
         INPUT_ALLOW_NATIVE_DECIDE: ${{ inputs.allow-native-decide }}
         INPUT_NO_SEMANTIC: ${{ inputs.no-semantic }}
       run: |
         set -euo pipefail
+        if [ -n "$INPUT_BASE_CERT" ]; then
+          if [ ! -f "$INPUT_BASE_CERT" ]; then
+            echo "Error: base-cert file not found: $INPUT_BASE_CERT" >&2
+            exit 2
+          fi
+          BASE_REAL="$(cd "$(dirname "$INPUT_BASE_CERT")" && pwd)/$(basename "$INPUT_BASE_CERT")"
+          for OUT_PATH in "$INPUT_CERT" "$INPUT_MARKDOWN" "$INPUT_DIFF_MARKDOWN" "$INPUT_DIFF_JSON"; do
+            if [ -z "$OUT_PATH" ]; then
+              continue
+            fi
+            OUT_DIR="$(dirname "$OUT_PATH")"
+            if [ -d "$OUT_DIR" ]; then
+              OUT_REAL="$(cd "$OUT_DIR" && pwd)/$(basename "$OUT_PATH")"
+              if [ "$BASE_REAL" = "$OUT_REAL" ] || { [ -e "$OUT_PATH" ] && [ "$INPUT_BASE_CERT" -ef "$OUT_PATH" ]; }; then
+                echo "Error: base-cert and output path point to the same file ($OUT_PATH); use distinct output paths." >&2
+                exit 2
+              fi
+            fi
+          done
+        fi
+
         PROJ_DIR="$(cd "$INPUT_PROJECT" && pwd)"
         if [ -z "${ELAN_TOOLCHAIN:-}" ] && [ -f "$PROJ_DIR/lean-toolchain" ]; then
           ELAN_TOOLCHAIN="$(tr -d '[:space:]' < "$PROJ_DIR/lean-toolchain")"
@@ -136,10 +188,51 @@ runs:
           ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
           ${MODULES_ARR[@]+"${MODULES_ARR[@]}"} || RC=$?
 
+        DIFF_RC=0
+        if [ -n "$INPUT_BASE_CERT" ] && [ -f "$INPUT_CERT" ]; then
+          DIFF_FLAGS=(--markdown "$INPUT_DIFF_MARKDOWN" --json "$INPUT_DIFF_JSON")
+          if [ "$INPUT_STRICT" = "true" ]; then
+            DIFF_FLAGS+=(--strict)
+          fi
+          if [ "$INPUT_ALLOW_TYPE_CHANGE" = "true" ]; then
+            DIFF_FLAGS+=(--allow-type-change)
+          fi
+          if [ "$INPUT_ALLOW_REMOVED" = "true" ]; then
+            DIFF_FLAGS+=(--allow-removed)
+          fi
+          if [ "$INPUT_ALLOW_BV_DECIDE" = "true" ]; then
+            DIFF_FLAGS+=(--allow-bv-decide)
+          fi
+          if [ "$INPUT_ALLOW_NATIVE_DECIDE" = "true" ]; then
+            DIFF_FLAGS+=(--allow-native-decide)
+          fi
+          "$BIN" diff \
+            "${DIFF_FLAGS[@]}" \
+            "$INPUT_BASE_CERT" \
+            "$INPUT_CERT" || DIFF_RC=$?
+        fi
+
         if [ -n "${GITHUB_OUTPUT:-}" ]; then
-          printf 'cert-path=%s\nmarkdown-path=%s\n' "$INPUT_CERT" "$INPUT_MARKDOWN" >> "$GITHUB_OUTPUT"
+          {
+            printf 'cert-path=%s\n' "$INPUT_CERT"
+            printf 'markdown-path=%s\n' "$INPUT_MARKDOWN"
+            if [ -n "$INPUT_BASE_CERT" ]; then
+              printf 'diff-markdown-path=%s\n' "$INPUT_DIFF_MARKDOWN"
+              printf 'diff-json-path=%s\n' "$INPUT_DIFF_JSON"
+            fi
+          } >> "$GITHUB_OUTPUT"
         fi
-        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_MARKDOWN" ]; then
-          cat "$INPUT_MARKDOWN" >> "$GITHUB_STEP_SUMMARY"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          if [ -f "$INPUT_MARKDOWN" ]; then
+            cat "$INPUT_MARKDOWN" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$INPUT_BASE_CERT" ] && [ -f "$INPUT_DIFF_MARKDOWN" ]; then
+            printf '\n' >> "$GITHUB_STEP_SUMMARY"
+            cat "$INPUT_DIFF_MARKDOWN" >> "$GITHUB_STEP_SUMMARY"
+          fi
         fi
-        exit "$RC"
+
+        if [ "$RC" -ne 0 ]; then
+          exit "$RC"
+        fi
+        exit "$DIFF_RC"

@@ -11,7 +11,7 @@ lake exe lean-cut audit --project /path/to/project --strict \
   --cert audit.json --markdown audit.md MyProject
 ```
 
-- `--cert FILE` writes the full JSON audit report with fingerprints. Note that the top-level report digest hashes the summary/findings fields; `defFingerprints` and the `seam` block (when appended by `seam`) are stored in the JSON outside that digest.
+- `--cert FILE` writes the full JSON audit report with 256-bit SHA-256 fingerprints and a top-level `certificateSha256` computed over the full canonical JSON report (including `defFingerprints` and `seam` when present).
 - `--markdown FILE` writes a concise Markdown summary (suitable for `GITHUB_STEP_SUMMARY`), not the full per-node JSON detail.
 
 What `audit` reports:
@@ -42,7 +42,7 @@ lake exe lean-cut seam --project /path/to/project --strict \
 
 ### Reachable definition classifications
 
-- `VERIFIED-BRIDGE`: Covered by at least one theorem with no issues detected by the implemented checks and no parametricity witness found. When every covering theorem requires explicit `Prop` hypotheses (extracted from theorem types), `lean-cut` marks it `conditional` and prints premise labels (e.g. `h:GT.gt`) from a smallest-length covering set. Implicit `{h : P}` and `Subtype` preconditions are not listed in `actingPremises`.
+- `VERIFIED-BRIDGE`: Covered by at least one theorem with no issues detected by the implemented checks and no parametricity witness found. When every covering theorem carries logical preconditions (explicit `(h : P)`, non-typeclass implicit `{h : P}`, or `Subtype` domain constraints `(x : {v // P v})`, extracted directly from theorem types), `lean-cut` marks it `conditional` and prints premise labels (e.g. `h:GT.gt`, `{h:GT.gt}`, `x:Subtype(GT.gt)`) from a smallest-length covering set.
 - `DECLARED-PREMISE`: A reachable trust escape explicitly acknowledged in `allowed_escapes`, or an uncovered reachable definition (with no unallowed trust escape) listed in `allowed_premises` (or `premises` in `#lean_cut_seam`).
 - `EXEC-TRUST-ESCAPE`: Reachable `unsafe`, `@[implemented_by]`, `@[extern]`, `opaque`, or `partial` definition, with its shortest call path from `entries`.
 - `UNCOVERED-EXEC`: Reachable definition with no covering theorems and not listed in `allowed_premises` (compiler structure field getters and `Prop` predicates are excluded).
@@ -65,16 +65,20 @@ lake exe lean-cut seam --project /path/to/project --strict \
 lake exe lean-cut diff --strict base-cert.json head-cert.json
 ```
 
-Optional flags: `--allow-type-change`, `--allow-removed`, `--allow-bv-decide`, `--markdown FILE`, `--json FILE`.
+Optional flags: `--allow-type-change`, `--allow-removed`, `--allow-bv-decide`, `--allow-native-decide`, `--markdown FILE`, `--json FILE`.
 
 Detects:
 
-- `STATEMENT-CHANGED`: DAG-memoized fingerprint of the theorem type changed (alpha-invariant over binder names and universe parameter names, using SHA-256 truncated to 64 bits per DAG node).
+- `SCHEMA-MISMATCH`: `base` and `head` use incompatible report schemas or fingerprint formats (e.g. comparing a `v4` 64-bit report from `v1.0.x` with a `v5` 256-bit report from `v1.1.0`); regenerate the base report with the same `lean-cut` version.
+- `STATEMENT-CHANGED`: DAG-memoized 256-bit SHA-256 fingerprint of the theorem type changed (alpha-invariant over binder names and universe parameter names).
 - `SPEC-DEF-CHANGED`: A theorem's statement did not change, but a target `def` transitively referenced by its statement changed, a `def` was converted to `opaque`, or a referenced `opaque` changed its type. Changes to an `opaque` body alone are not tracked (its fingerprint hashes the type plus `::<opaque>`).
 - `THEOREM-REMOVED`: A theorem present in `base` is absent in `head`.
 - Audit regressions (`FAIL`): `NEW-SORRY`, `NEW-CUSTOM-AXIOM`, `NEW-NATIVE-DECIDE`, `NEW-BV-DECIDE`, `NEW-TRUST-LEAK`, `NEW-DEGEN-SPEC`, `NEW-SEMANTIC-VACUOUS`, `NEW-TAUTOLOGY`, `NEW-REDUNDANT-PROP`, `NEW-UNUSED-PROP`, `NEW-TRANSITIVE-UNUSED-PROP`.
 - Audit warnings (`WARN`): `NEW-SELF-IDENTITY`, `NEW-UNUSED-TYPECLASS`, `NEW-TRANSITIVE-TYPECLASS`, `NEW-UNUSED-STRUCT-FIELD`, `BLOWUP-REGRESSION`.
-- Seam regressions (`FAIL`) and warnings (`WARN`), **evaluated only when both JSON reports include a `seam` section**: `NEW-EXEC-TRUST-ESCAPE`, `NEW-PARAMETRIC-SPEC`, `CLAIM-BROKEN`, `CLAIM-REMOVED`, `REFUSAL-BYPASSED`, `REFUSAL-REMOVED`, `ENTRIES-CHANGED` (`FAIL`); `NEW-DISCONNECTED-SPEC`, `NEW-UNCOVERED-EXEC`, `BOUNDARY-COVERAGE-DROP`, `REFUSAL-INCONCLUSIVE` (`WARN`). Removing the entire `seam` section from `head`, or changing `strict_boundary` / allow policies, is not directly caught by `diff`.
+- Seam regressions (`FAIL`) and warnings (`WARN`):
+  - If `base` includes a `seam` section and `head` omits it: `SEAM-SECTION-REMOVED` (`FAIL`).
+  - When both reports include a `seam` section: `NEW-EXEC-TRUST-ESCAPE`, `NEW-PARAMETRIC-SPEC`, `CLAIM-BROKEN`, `CLAIM-REMOVED`, `REFUSAL-BYPASSED` (backed by `Meta.check` `BYPASSED`), `REFUSAL-FAILED` (`INVALID`/`MISSING`/`UNCOVERED`), `REFUSAL-REMOVED`, `ENTRIES-CHANGED`, `STRICT-BOUNDARY-WEAKENED`, `NEW-ALLOWED-ESCAPE` (`FAIL`); `NEW-DISCONNECTED-SPEC`, `NEW-UNCOVERED-EXEC`, `NEW-ALLOWED-PREMISE`, `BOUNDARY-COVERAGE-DROP`, `REFUSAL-INCONCLUSIVE` (`WARN`).
+  - Note: changes to audit-level allow policies (such as `--allow-bv-decide` / `--allow-native-decide`) are not stored in `seam` and are governed by `diff` CLI flags.
 
 ## `weaken`: iterative typeclass binder removal
 
@@ -88,6 +92,6 @@ Attempts iterative removal of unused `Prop`-typed typeclass binders (anonymous `
 ## Solver and scanner bounds
 
 - **Bounded semantic probes:** Use `rfl`, `assumption`, `contradiction`, `subst`, `omega`, closed `decide`, bounded `And` splitting (depth 4), and concrete counterexample sampling (up to 16 tuples over up to 6 leading binders, drawn from small defaults such as `{0, 1, 2}`, `[]`, `""`, `Inhabited.default`) within fixed heartbeat limits.
-- **Premise reduction and redundancy windows:** Vacuous-premise reduction runs greedy deletion when there are at most 8 eligible explicit `Prop` binders (not proved minimal). Redundancy probing requires at least 2 live explicit `Prop` binders and at most 6 eligible explicit `Prop` binders total (including already-unused ones).
+- **Premise reduction and redundancy windows:** Vacuous-premise reduction runs greedy deletion when there are at most 8 eligible logical `Prop` hypotheses (explicit or non-typeclass implicit; not proved minimal). Redundancy probing requires at least 2 live logical `Prop` hypotheses and at most 6 eligible logical `Prop` hypotheses total (including already-unused ones).
 - **Parametric replacement scope:** Checks one `def` at a time (not joint multi-def substitutions), unfolds non-recursive target `Prop` `def` bodies up to 256 DAG nodes per definition, and skips `def`s instantiated at multiple distinct universe levels within the same theorem.
-- **Eta-contracted proofs:** Premise label extraction and vacuity/tautology probes read theorem types (`ti.type`), whereas proof-body binder pairing (`auditBinders`) — and therefore redundancy binder positions — stops conservatively when leading `.lam` binders are absent.
+- **Eta-contracted proofs:** Premise label extraction and semantic vacuity, tautology, and redundancy probes all read directly from theorem types (`ti.type`), whereas proof-body binder pairing (`auditBinders`, used for syntactic unused-binder checks) stops conservatively when leading `.lam` binders are absent.

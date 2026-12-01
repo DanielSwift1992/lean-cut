@@ -37,6 +37,7 @@ Diff options:
   --allow-type-change    Downgrade statement/spec-def changes from FAIL to WARN
   --allow-removed        Downgrade removed theorems from FAIL to WARN
   --allow-bv-decide      Do not fail on new bv_decide uses
+  --allow-native-decide  Do not fail on new native_decide uses
   --markdown FILE        Write diff Markdown report to FILE
   --json FILE            Write diff JSON report to FILE
 
@@ -164,7 +165,7 @@ private unsafe def cmdAuditOrSeam (isSeam : Bool) (rawArgs : List String) : IO U
     let seamRep ← Seam.analyzeSeam extracted res entries claims refusals allowedPremises allowedEscapes
       (allowBvDecide := allowBv) (allowNativeDecide := allowNative)
       (strictBoundary := strictBoundary) (runParametricCheck := !cli.noSemantic)
-    res := { res with seam := some seamRep }
+    res := Graph.withComputedCertificateSha256 { res with seam := some seamRep }
 
   Report.printAuditReport res
   if let some s := res.seam then
@@ -200,6 +201,7 @@ private def cmdDiff (rawArgs : List String) : IO UInt32 := do
     (allowTypeChange := cli.allowTypeChange)
     (allowRemoved := cli.allowRemoved)
     (allowBvDecide := cli.allowBvDecide)
+    (allowNativeDecide := cli.allowNativeDecide)
   Report.printDiffReport rep
   if let some mdPath := cli.markdown then
     IO.FS.writeFile mdPath (Report.buildDiffMarkdown rep)

@@ -143,6 +143,15 @@ partial def isNegGoal (e : Expr) : Bool :=
     | .const n _ => n == ``False || n == ``Empty || n == ``PEmpty || n == ``Not || n == ``Ne
     | _ => false
 
+/-- True when a telescope binder is a logical `Prop` hypothesis: either explicit `(h : P)`
+    or a non-typeclass implicit `{h : P}`. Excludes typeclass instances `[C]`. -/
+private def isLogicalPropHyp (d : LocalDecl) : MetaM Bool := do
+  if !(← try isProp d.type catch _ => pure false) then return false
+  if d.binderInfo == .default then return true
+  if d.binderInfo == .implicit || d.binderInfo == .strictImplicit then
+    return (← try isClass? d.type catch _ => pure none).isNone
+  return false
+
 def checkSemanticVacuous (expandedTy : Expr) (useOmega : Bool) : MetaM Bool := do
   runIsolated do
     forallTelescope expandedTy fun fvars body => do
@@ -150,7 +159,7 @@ def checkSemanticVacuous (expandedTy : Expr) (useOmega : Bool) : MetaM Bool := d
       let mut hasPropPremise := false
       for fv in fvars do
         let d ← fv.fvarId!.getDecl
-        if d.binderInfo == .default && (← isProp d.type) then
+        if ← isLogicalPropHyp d then
           hasPropPremise := true
       if !hasPropPremise then return false
       let mvar ← mkFreshExprSyntheticOpaqueMVar (.const ``False [])
@@ -167,7 +176,7 @@ def checkSemanticTautology (expandedTy : Expr) (useOmega : Bool) : MetaM Bool :=
       let mut propFvarIds : Array FVarId := #[]
       for fv in fvars do
         let d ← fv.fvarId!.getDecl
-        if d.binderInfo == .default && (← isProp d.type) then
+        if ← isLogicalPropHyp d then
           propFvarIds := propFvarIds.push fv.fvarId!
         else
           nonPropFvars := nonPropFvars.push fv
@@ -244,10 +253,46 @@ private def runMetaBoolIO (env : Environment) (hbK : Nat) (m : MetaM Bool) : IO 
   | .ok (b, _) => pure b
   | .error _ => pure false
 
+/-- Extract telescope indices and display names of all droppable logical `Prop` hypotheses
+    directly from `expandedTy` (independent of whether the proof term is eta-contracted). -/
+private def extractTypePropPositions (expandedTy : Expr) : MetaM (Array (Nat × String)) := do
+  forallTelescope expandedTy fun fvars body => do
+    let lctx ← getLCtx
+    let mut out : Array (Nat × String) := #[]
+    for i in [:fvars.size] do
+      let fv := fvars[i]!
+      let id := fv.fvarId!
+      let d := lctx.get! id
+      if ← isLogicalPropHyp d then
+        let mut usedInType := body.containsFVar id
+        if !usedInType then
+          for j in [i + 1 : fvars.size] do
+            let dj := lctx.get! fvars[j]!.fvarId!
+            if dj.type.containsFVar id then
+              usedInType := true
+              break
+        if !usedInType then
+          out := out.push (i, d.userName.toString)
+    return out
+
+private def runMetaPositionsIO (env : Environment) (hbK : Nat)
+    (m : MetaM (Array (Nat × String))) : IO (Array (Nat × String)) := do
+  let initHb ← IO.getNumHeartbeats
+  let ctx : Core.Context := {
+    fileName := "<semantic>"
+    fileMap := default
+    maxHeartbeats := hbK * 1000
+    initHeartbeats := initHb
+  }
+  let st : Core.State := { env := env }
+  match ← (m.run'.run ctx st).toIO' with
+  | .ok (arr, _) => pure arr
+  | .error _ => pure #[]
+
 /-- Run semantic cut checks in isolated `CoreM` calls via `.toIO'` so per-theorem
     heartbeat limits are cleanly caught and never abort the main audit. -/
 def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name → Bool)
-    (binders : Array BinderAudit) (alreadyUnused : Array String)
+    (_binders : Array BinderAudit) (alreadyUnused : Array String)
     : IO SemanticCutResult := do
   let expandedTy : Expr ←
     if ty.getUsedConstants.any isTargetPropDef then
@@ -265,11 +310,7 @@ def runSemanticCutIO (env : Environment) (ty : Expr) (isTargetPropDef : Name →
     else
       pure ty
   let useOmega := hasArithSignal expandedTy
-  let mut expPropPositions : Array (Nat × String) := #[]
-  for i in [:binders.size] do
-    let b := binders[i]!
-    if b.isProp && b.isExplicit && !b.usedInType then
-      expPropPositions := expPropPositions.push (i, b.name)
+  let expPropPositions ← runMetaPositionsIO env 800 (extractTypePropPositions expandedTy)
   let vac ← runMetaBoolIO env 1000 (checkSemanticVacuous expandedTy useOmega)
   if vac then
     let mut dropped : Std.HashSet Nat := {}

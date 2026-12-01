@@ -532,7 +532,6 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
       defFps := defFps.push { name := d.name, bodySha256 := d.canonicalBody, deps := localDeps }
 
   let mut thmFps : Array TheoremFingerprint := #[]
-  let mut digestParts : Array String := #[]
   for r in thms do
     let typeHash := r.canonicalType
     let specDefs := dedupSort <| r.typeConsts.filter fun c => defSet.contains c
@@ -544,12 +543,6 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
       dagNodes := r.dagNodes
       treeNodes := r.treeNodes
     }
-    let axSorted := dedupSort r.axioms
-    let leakSorted := dedupSort (r.unsafeDeps ++ r.implementedByDeps ++ r.externDeps)
-    let line := s!"{r.name}|{r.module}|{typeHash}|{r.dagNodes}|{axSorted.toList}|{r.unusedPropBinders.toList}|{r.deadBindingPropBinders.toList}|{r.redundantPropBinders.toList}|{r.vacuousPremises}|{r.tautologyGoal}|{leakSorted.toList}"
-    digestParts := digestParts.push line
-
-  let certSha := Hash.sha256 (String.intercalate "\n" digestParts.toList)
 
   let axFootprint :=
     (axCountMap.toList.toArray.map fun (k, v) => { axiomName := k, count := v : AxiomCount })
@@ -569,10 +562,10 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
     else if a.dagNodes != b.dagNodes then a.dagNodes > b.dagNodes
     else a.theoremName < b.theoremName
 
-  return {
+  let raw : AuditResult := {
     label := opts.label
     verdict := verdict
-    certificateSha256 := certSha
+    certificateSha256 := ""
     failReasons := failReasons
     warnReasons := warnReasons
     rawItemCount := extracted.rawItemCount
@@ -612,5 +605,13 @@ def analyze (extracted : Kernel.ExtractedKernel) (opts : AuditOptions) : AuditRe
     theoremFingerprints := thmFps
     defFingerprints := defFps
   }
+  return { raw with certificateSha256 := Hash.sha256 (Lean.toJson raw).compress }
+
+/-- Deterministic 256-bit SHA-256 over the full canonical JSON report (including `defFingerprints` and `seam`). -/
+def computeCertificateSha256 (res : AuditResult) : String :=
+  Hash.sha256 (Lean.toJson { res with certificateSha256 := "" }).compress
+
+def withComputedCertificateSha256 (res : AuditResult) : AuditResult :=
+  { res with certificateSha256 := computeCertificateSha256 res }
 
 end LeanCut.Graph

@@ -127,6 +127,7 @@ def elabLeanCutSeam : CommandElab := fun stx => do
     (escapeList.map (·.toString))
     (strictBoundary := strictB)
     (runParametricCheck := true)
+  let audit := Graph.withComputedCertificateSha256 { audit with seam := some seam }
 
   let mut lines : Array String := #[
     s!"[lean-cut] {mainMod} | Audit: {audit.verdict} | Seam: {seam.verdict} | Cert: {takeStr audit.certificateSha256 16}...",
